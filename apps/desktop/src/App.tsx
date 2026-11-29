@@ -441,18 +441,28 @@ export function App() {
     connectTo(p);
   }
 
+  // The set's order is the Favorites tab's order; new stars go last.
+  function saveFavorites(next: Set<string>) {
+    try {
+      localStorage.setItem(FAV_KEY, JSON.stringify([...next]));
+    } catch {
+      /* not persisted; fine */
+    }
+    return next;
+  }
+
   function toggleFavorite(p: Profile) {
     setFavorites((f) => {
       const next = new Set(f);
       if (next.has(p.id)) next.delete(p.id);
       else next.add(p.id);
-      try {
-        localStorage.setItem(FAV_KEY, JSON.stringify([...next]));
-      } catch {
-        /* not persisted; fine */
-      }
-      return next;
+      return saveFavorites(next);
     });
+  }
+
+  function reorderFavorites(ids: string[]) {
+    // Stars of profiles not listed (removed ones) keep their place at the end.
+    setFavorites((f) => saveFavorites(new Set([...ids, ...f])));
   }
 
   async function reorder(ids: string[]) {
@@ -469,7 +479,10 @@ export function App() {
   const visible = useMemo(() => {
     const q = query.trim().toLowerCase();
     let list = profiles;
-    if (tab === "favorites") list = list.filter((p) => favorites.has(p.id));
+    if (tab === "favorites") {
+      const byId = new Map(profiles.map((p) => [p.id, p]));
+      list = [...favorites].flatMap((id) => byId.get(id) ?? []);
+    }
     if (tab === "recent")
       list = list
         .filter((p) => p.last_connected_at)
@@ -726,7 +739,7 @@ export function App() {
               favorites={favorites}
               onPick={onPick}
               onToggleFavorite={toggleFavorite}
-              onReorder={tab === "all" && !query.trim() ? reorder : undefined}
+              onReorder={query.trim() ? undefined : tab === "all" ? reorder : tab === "favorites" ? reorderFavorites : undefined}
             />
           )}
         </ScrollFade>
