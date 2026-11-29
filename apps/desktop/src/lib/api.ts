@@ -43,6 +43,7 @@ export const api = {
   importProfiles: (paths: string[]) => invoke<ImportResult>("import_profiles", { paths }),
   updateProfile: (id: string, edit: ProfileEdit) => invoke<Profile>("update_profile", { id, edit }),
   removeProfile: (id: string) => invoke<void>("remove_profile", { id }),
+  reorderProfiles: (ids: string[]) => invoke<void>("reorder_profiles", { ids }),
   connect: (id: string, input?: ConnectInput, remember?: boolean, name?: string) =>
     invoke<void>("connect", { id, input: input ?? {}, remember, name }),
   answerChallenge: (response: string) => invoke<void>("answer_challenge", { response }),

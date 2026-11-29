@@ -24,6 +24,10 @@ pub trait Daemon {
 
     fn remove_profile(&self, id: &str) -> zbus::Result<()>;
 
+    /// Profile ids in the order to list them; unknown ids are ignored and
+    /// unlisted profiles go after the listed ones.
+    fn reorder_profiles(&self, ids: &[String]) -> zbus::Result<()>;
+
     /// `secrets` is a JSON `Secrets`; `{}` for certificate-only profiles.
     /// If something is missing, the status turns `needs_credentials` with a
     /// `request` saying what.

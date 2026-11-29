@@ -229,6 +229,16 @@ async fn update_profile(
 }
 
 #[tauri::command]
+async fn reorder_profiles(daemon: State<'_, Daemon>, ids: Vec<String>) -> Result<(), String> {
+    daemon
+        .get()
+        .await?
+        .reorder_profiles(&ids)
+        .await
+        .map_err(err)
+}
+
+#[tauri::command]
 async fn remove_profile(daemon: State<'_, Daemon>, id: String) -> Result<(), String> {
     daemon.get().await?.remove_profile(&id).await.map_err(err)
 }
@@ -962,6 +972,7 @@ pub fn run() {
             import_profiles,
             update_profile,
             remove_profile,
+            reorder_profiles,
             connect,
             disconnect,
             get_status,

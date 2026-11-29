@@ -249,6 +249,10 @@ impl Manager {
         self.store.update(id, edit)
     }
 
+    pub fn reorder(&mut self, ids: &[String]) -> Result<()> {
+        self.store.reorder(ids)
+    }
+
     pub fn remove(&mut self, id: &str) -> Result<()> {
         if self.status.profile_id.as_deref() == Some(id) && self.session.is_some() {
             bail!("Disconnect before removing the profile in use.");

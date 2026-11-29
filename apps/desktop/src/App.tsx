@@ -455,6 +455,17 @@ export function App() {
     });
   }
 
+  async function reorder(ids: string[]) {
+    const rank = new Map(ids.map((id, i) => [id, i]));
+    setProfiles((list) => [...list].sort((a, b) => (rank.get(a.id) ?? Infinity) - (rank.get(b.id) ?? Infinity)));
+    try {
+      await api.reorderProfiles(ids);
+    } catch (e) {
+      setNotice(errorText(e));
+      refreshProfiles();
+    }
+  }
+
   const visible = useMemo(() => {
     const q = query.trim().toLowerCase();
     let list = profiles;
@@ -715,6 +726,7 @@ export function App() {
               favorites={favorites}
               onPick={onPick}
               onToggleFavorite={toggleFavorite}
+              onReorder={tab === "all" && !query.trim() ? reorder : undefined}
             />
           )}
         </ScrollFade>

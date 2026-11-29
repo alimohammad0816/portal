@@ -131,6 +131,17 @@ impl DaemonIface {
         to_json(&p)
     }
 
+    /// The profile ids in the order the user wants them listed.
+    async fn reorder_profiles(
+        &self,
+        #[zbus(header)] hdr: Header<'_>,
+        #[zbus(connection)] conn: &Connection,
+        ids: Vec<String>,
+    ) -> fdo::Result<()> {
+        self.authorize(conn, &hdr, ACTION_MANAGE_PROFILES).await?;
+        self.mgr.lock().await.reorder(&ids).map_err(failed)
+    }
+
     async fn remove_profile(
         &self,
         #[zbus(header)] hdr: Header<'_>,

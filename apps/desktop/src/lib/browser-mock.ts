@@ -188,6 +188,12 @@ export const mockInvoke = async (cmd: string, args: Record<string, unknown> = {}
       }
       return { ...p };
     }
+    case "reorder_profiles": {
+      const ids = args.ids as string[];
+      const rank = (p: Profile) => (ids.includes(p.id) ? ids.indexOf(p.id) : Infinity);
+      profiles.sort((a, b) => rank(a) - rank(b));
+      return null;
+    }
     case "remove_profile": {
       const i = profiles.findIndex((x) => x.id === args.id);
       if (i >= 0) profiles.splice(i, 1);

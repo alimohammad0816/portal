@@ -169,6 +169,24 @@ impl ProfileStore {
         Ok(())
     }
 
+    /// Put the profiles in the order of `ids`. Unknown ids are ignored and
+    /// profiles missing from `ids` (say, imported meanwhile) keep their
+    /// relative order after the listed ones.
+    pub fn reorder(&mut self, ids: &[String]) -> Result<()> {
+        let rank = |p: &Profile| ids.iter().position(|id| *id == p.id).unwrap_or(usize::MAX);
+        let mut next = self.profiles.clone();
+        next.sort_by_key(rank); // stable: unlisted ones stay as they were
+        if next
+            .iter()
+            .map(|p| &p.id)
+            .eq(self.profiles.iter().map(|p| &p.id))
+        {
+            return Ok(());
+        }
+        self.profiles = next;
+        self.save_index()
+    }
+
     pub fn mark_connected(&mut self, id: &str) {
         if let Some(p) = self.profiles.iter_mut().find(|p| p.id == id) {
             p.last_connected_at = Some(now());
@@ -209,6 +227,22 @@ mod tests {
     use super::*;
 
     const CFG: &str = "client\nremote nl-ams-01.example.net 443 tcp\nauth-user-pass\n";
+
+    #[test]
+    fn reorder_persists_and_keeps_unlisted() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = ProfileStore::open(dir.path().join("profiles")).unwrap();
+        let a = store.import("a.ovpn", CFG).unwrap().id;
+        let b = store.import("b.ovpn", CFG).unwrap().id;
+        let c = store.import("c.ovpn", CFG).unwrap().id;
+        store
+            .reorder(&[c.clone(), "nope".into(), a.clone()])
+            .unwrap();
+        let ids = |s: &ProfileStore| s.list().iter().map(|p| p.id.clone()).collect::<Vec<_>>();
+        assert_eq!(ids(&store), [c.clone(), a.clone(), b.clone()]);
+        let reopened = ProfileStore::open(dir.path().join("profiles")).unwrap();
+        assert_eq!(ids(&reopened), [c, a, b]);
+    }
 
     #[test]
     fn import_update_remove_roundtrip() {
