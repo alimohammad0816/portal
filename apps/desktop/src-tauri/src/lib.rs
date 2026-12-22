@@ -1,6 +1,7 @@
 //! Desktop shell: bridges the web UI to `portald` over D-Bus, owns the tray
 //! icon, and keeps running in the tray when the window is closed.
 
+#[cfg(target_os = "linux")]
 mod apps;
 mod keyring;
 mod latency;
@@ -37,16 +38,23 @@ impl Daemon {
         if let Some(p) = guard.as_ref() {
             return Ok(p.clone());
         }
-        let conn = if use_session_bus() {
-            zbus::Connection::session().await
-        } else {
-            zbus::Connection::system().await
-        }
-        .map_err(|e| format!("Couldn't connect to D-Bus: {e}"))?;
+        let conn = portal_core::client::connect(use_session_bus())
+            .await
+            .map_err(connect_error)?;
         let proxy = DaemonProxy::new(&conn).await.map_err(err)?;
         *guard = Some(proxy.clone());
         Ok(proxy)
     }
+}
+
+#[cfg(target_os = "linux")]
+fn connect_error(e: zbus::Error) -> String {
+    format!("Couldn't connect to D-Bus: {e}")
+}
+
+#[cfg(target_os = "macos")]
+fn connect_error(_: zbus::Error) -> String {
+    "The Portal service isn't running.".into()
 }
 
 /// Turn a D-Bus error into the message the daemon meant to show.
@@ -396,6 +404,18 @@ async fn get_status(daemon: State<'_, Daemon>) -> Result<Status, String> {
     parse(daemon.get().await?.get_status().await.map_err(err)?)
 }
 
+/// macOS has no way to split by app without an Apple developer account, so
+/// the window doesn't offer it.
+#[cfg(target_os = "macos")]
+mod apps {
+    #[derive(serde::Serialize)]
+    pub struct InstalledApp {}
+
+    pub fn installed() -> Vec<InstalledApp> {
+        Vec::new()
+    }
+}
+
 #[tauri::command]
 async fn list_apps() -> Result<Vec<apps::InstalledApp>, String> {
     tauri::async_runtime::spawn_blocking(apps::installed)
@@ -640,7 +660,7 @@ async fn watch_networks(app: AppHandle) {
                 && p.auto_connect_untrusted
                 && !p.trusted_networks.contains(&n.name)
             {
-                auto_connect(&app, None, &format!("untrusted network {}", n.name)).await;
+                auto_connect(&app, None, &format!("untrusted network {:?}", n.name)).await;
             }
         }
     })
@@ -661,6 +681,15 @@ fn set_prefs(prefs: prefs::Prefs) -> Result<prefs::Prefs, String> {
 #[tauri::command]
 async fn current_network() -> Option<network::Network> {
     network::current().await
+}
+
+/// Let Portal see Wi-Fi names (macOS), then say which network this is.
+#[tauri::command]
+async fn allow_network_names(app: AppHandle) -> Result<Option<network::Network>, String> {
+    #[cfg(target_os = "macos")]
+    network::allow_names(&app).await?;
+    let _ = app;
+    Ok(network::current().await)
 }
 
 #[derive(Serialize, serde::Deserialize, Clone)]
@@ -715,6 +744,8 @@ fn connect_arg(args: impl IntoIterator<Item = String>) -> Option<Option<String>>
 
 fn show_main(app: &AppHandle) {
     if let Some(w) = app.get_webview_window("main") {
+        #[cfg(target_os = "macos")]
+        let _ = app.set_dock_visibility(true);
         let _ = w.show();
         let _ = w.unminimize();
         let _ = w.set_focus();
@@ -740,7 +771,8 @@ fn build_tray(app: &AppHandle) -> tauri::Result<Tray> {
     let mut builder = TrayIconBuilder::with_id("main")
         .tooltip("Portal")
         .menu(&menu)
-        .show_menu_on_left_click(false)
+        // A click opens the menu on macOS, like its other menu bar items.
+        .show_menu_on_left_click(cfg!(target_os = "macos"))
         .on_menu_event(|app, event| match event.id.as_ref() {
             "show" => show_main(app),
             "quit" => app.exit(0),
@@ -771,12 +803,18 @@ fn build_tray(app: &AppHandle) -> tauri::Result<Tray> {
                 button_state: MouseButtonState::Up,
                 ..
             } = event
+                && cfg!(not(target_os = "macos"))
             {
                 show_main(tray.app_handle());
             }
         });
     if let Ok(icon) = tray_image(false) {
         builder = builder.icon(icon);
+        // macOS paints it to suit the menu bar.
+        #[cfg(target_os = "macos")]
+        {
+            builder = builder.icon_as_template(true);
+        }
     }
     builder.build(app)?;
     Ok(Tray {
@@ -823,7 +861,10 @@ fn update_tray(app: &AppHandle, s: &Status, profile_name: Option<&str>) {
         if was != u8::from(connected)
             && let Ok(image) = tray_image(connected)
         {
+            #[cfg(target_os = "linux")]
             let _ = icon.set_icon(Some(image));
+            #[cfg(target_os = "macos")]
+            let _ = icon.set_icon_with_as_template(Some(image), true);
         }
     }
 }
@@ -841,7 +882,12 @@ async fn pump_events(app: AppHandle) {
             let mut status = d.receive_status_changed().await.map_err(err)?;
             let mut log = d.receive_log_line().await.map_err(err)?;
             let mut settings = d.receive_settings_changed().await.map_err(err)?;
+            // On macOS we have the daemon's own socket, which closes when it
+            // goes away: then all the streams end.
+            #[cfg(target_os = "linux")]
             let mut owner = d.inner().receive_owner_changed().await.map_err(err)?;
+            #[cfg(target_os = "macos")]
+            let mut owner = futures_util::stream::empty::<Option<()>>();
 
             let initial: Status = parse(d.get_status().await.map_err(err)?)?;
             if last_reachable != Some(true) {
@@ -900,7 +946,7 @@ async fn pump_events(app: AppHandle) {
                         }
                         let _ = app.emit("portal://daemon", DaemonInfo { bus: bus_name(), reachable: true, error: None });
                     }
-                    else => return Err("Lost the D-Bus connection.".to_string()),
+                    else => return Err(LOST.to_string()),
                 }
             }
         }
@@ -925,6 +971,12 @@ async fn pump_events(app: AppHandle) {
         tokio::time::sleep(Duration::from_secs(2)).await;
     }
 }
+
+const LOST: &str = if cfg!(target_os = "macos") {
+    "The Portal service stopped."
+} else {
+    "Lost the D-Bus connection."
+};
 
 fn bus_name() -> &'static str {
     if use_session_bus() {
@@ -985,6 +1037,7 @@ pub fn run() {
             get_prefs,
             set_prefs,
             current_network,
+            allow_network_names,
             exit_info,
             saved_credentials,
             forget_credentials,
@@ -999,6 +1052,8 @@ pub fn run() {
             let hidden = std::env::args().any(|a| a == "--hidden");
             if hidden && let Some(w) = app.get_webview_window("main") {
                 let _ = w.hide();
+                #[cfg(target_os = "macos")]
+                let _ = app.handle().set_dock_visibility(false);
             }
             let connect_arg = connect_arg(std::env::args());
             tauri::async_runtime::spawn(async move {
@@ -1016,10 +1071,19 @@ pub fn run() {
             if let WindowEvent::CloseRequested { api, .. } = event {
                 api.prevent_close();
                 let _ = window.hide();
+                #[cfg(target_os = "macos")]
+                let _ = window.app_handle().set_dock_visibility(false);
             }
         })
-        .run(tauri::generate_context!())
-        .expect("error while running Portal");
+        .build(tauri::generate_context!())
+        .expect("error while running Portal")
+        .run(|_app, _event| {
+            // Opening the running app again, from Finder or Launchpad.
+            #[cfg(target_os = "macos")]
+            if let tauri::RunEvent::Reopen { .. } = _event {
+                show_main(_app);
+            }
+        });
 }
 
 #[cfg(test)]

@@ -3,6 +3,7 @@
 //! OpenVPN config parser/sanitizer.
 
 pub mod blocking;
+pub mod client;
 pub mod model;
 pub mod names;
 pub mod ovpn;

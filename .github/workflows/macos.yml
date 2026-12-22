@@ -1,0 +1,90 @@
+name: macOS
+
+# Checks the macOS code on Apple Silicon, builds the .pkg, and uses it for
+# real on the oldest supported macOS (packaging/ci/macos-test.sh). Called by the
+# CI and Release workflows. GitHub often has few Macs free and gives up on a
+# job after 15 minutes in the queue, so all of it runs on one.
+
+on:
+  workflow_call:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    name: Build and use
+    runs-on: macos-26
+    env:
+      # Baked into the app so it knows where to look for updates.
+      PORTAL_UPDATE_REPO: ${{ github.repository }}
+      MACOSX_DEPLOYMENT_TARGET: "26.0"
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/cache@v4
+        id: openvpn
+        with:
+          path: openvpn-macos
+          key: openvpn-macos-${{ hashFiles('packaging/macos/build-openvpn.sh') }}
+
+      - name: OpenVPN
+        if: steps.openvpn.outputs.cache-hit != 'true'
+        run: packaging/ci/annotate.sh "OpenVPN" packaging/macos/build-openvpn.sh openvpn-macos
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: package
+
+      - name: Clippy
+        run: |
+          mkdir -p apps/desktop/dist
+          echo '<html></html>' > apps/desktop/dist/index.html
+          packaging/ci/annotate.sh "Clippy" cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Tests
+        run: packaging/ci/annotate.sh "Tests" cargo test --workspace --locked
+
+      - uses: pnpm/action-setup@v4
+        with:
+          package_json_file: apps/desktop/package.json
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: apps/desktop/pnpm-lock.yaml
+
+      - name: App, service and CLI
+        run: |
+          (cd apps/desktop && pnpm install --frozen-lockfile)
+          packaging/ci/annotate.sh "App" pnpm -C apps/desktop tauri build --bundles app
+
+      - name: Package
+        run: packaging/ci/annotate.sh "Package" packaging/macos/build-pkg.sh openvpn-macos out/portal-macos-arm64.pkg
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: packages-macos
+          path: out/*
+          if-no-files-found: error
+
+      - name: Install, connect, split, disconnect, remove
+        env:
+          SHOT: ${{ github.workspace }}/screen.png
+        run: packaging/ci/annotate.sh "Use" packaging/ci/macos-test.sh out/portal-macos-arm64.pkg
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: screenshot-macos
+          path: screen.png
+          if-no-files-found: ignore
+
+      - name: Install and remove with Homebrew
+        run: packaging/ci/annotate.sh "Homebrew" packaging/ci/homebrew-test.sh out/portal-macos-arm64.pkg

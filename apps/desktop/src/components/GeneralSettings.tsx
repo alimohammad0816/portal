@@ -4,6 +4,7 @@ import { Button } from "@/components/ui/button";
 import { Label } from "@/components/ui/label";
 import { Switch } from "@/components/ui/switch";
 import type { Network, Prefs, Profile } from "@/lib/api";
+import { TRAY } from "@/lib/platform";
 
 function Row({
   id,
@@ -34,11 +35,14 @@ export function GeneralSettings({
   onChange,
   profiles,
   network,
+  onShowNetworkName,
 }: {
   prefs: Prefs;
   onChange: (p: Prefs) => void;
   profiles: Profile[];
   network: Network | null;
+  /** Ask macOS to let Portal see the Wi-Fi network's name. */
+  onShowNetworkName: () => void;
 }) {
   const set = (patch: Partial<Prefs>) => onChange({ ...prefs, ...patch });
   const trusted = network && prefs.trusted_networks.includes(network.name);
@@ -48,7 +52,7 @@ export function GeneralSettings({
       <Row
         id="pref-login"
         title="Start at login"
-        description="Portal waits in the tray, ready to connect."
+        description={`Portal waits in the ${TRAY}, ready to connect.`}
         checked={prefs.launch_at_login}
         onChange={(v) => set({ launch_at_login: v })}
       />
@@ -97,7 +101,12 @@ export function GeneralSettings({
             <span className="text-[13.5px] font-semibold">Trusted networks</span>
             <span className="text-xs text-muted-foreground">No automatic connection on these.</span>
           </div>
-          {network && !trusted && (
+          {network?.name === "" && (
+            <Button size="sm" variant="outline" onClick={onShowNetworkName}>
+              Show this network
+            </Button>
+          )}
+          {network?.name && !trusted && (
             <Button
               size="sm"
               variant="outline"
@@ -107,6 +116,11 @@ export function GeneralSettings({
             </Button>
           )}
         </div>
+        {network?.name === "" && (
+          <p className="text-xs leading-5 text-muted-foreground">
+            macOS hides Wi-Fi names from apps that can't use your location. Portal uses the permission only to read the name.
+          </p>
+        )}
         {prefs.trusted_networks.length === 0 ? (
           <p className="text-xs text-dim">None yet.</p>
         ) : (

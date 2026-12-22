@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<installer-gui-script minSpecVersion="2">
+  <title>Portal</title>
+  <options customize="never" require-scripts="false" rootVolumeOnly="true" hostArchitectures="arm64"/>
+  <volume-check>
+    <allowed-os-versions><os-version min="26.0"/></allowed-os-versions>
+  </volume-check>
+  <choices-outline><line choice="default"/></choices-outline>
+  <choice id="default" title="Portal"><pkg-ref id="io.github.alimohammad0816.Portal"/></choice>
+  <pkg-ref id="io.github.alimohammad0816.Portal" version="@VERSION@" onConclusion="none">portal.pkg</pkg-ref>
+</installer-gui-script>

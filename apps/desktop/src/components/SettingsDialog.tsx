@@ -25,6 +25,7 @@ import {
   type UpdateInfo,
 } from "@/lib/api";
 import { formatAgo } from "@/lib/format";
+import { isMac, KEYRING } from "@/lib/platform";
 import { cn } from "@/lib/utils";
 
 function ProfileRow({ profile, onChanged }: { profile: Profile; onChanged: () => void }) {
@@ -33,7 +34,7 @@ function ProfileRow({ profile, onChanged }: { profile: Profile; onChanged: () =>
   const [country, setCountry] = useState(profile.country ?? "");
   const [dco, setDco] = useState(!profile.disable_dco);
   const [extra, setExtra] = useState(profile.extra_directives);
-  const [advanced, setAdvanced] = useState(profile.disable_dco || profile.extra_directives !== "");
+  const [advanced, setAdvanced] = useState((profile.disable_dco && !isMac) || profile.extra_directives !== "");
   const [confirming, setConfirming] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [saved, setSaved] = useState<SavedCredentials>({ login: false, key: false, proxy: false });
@@ -119,7 +120,7 @@ function ProfileRow({ profile, onChanged }: { profile: Profile; onChanged: () =>
       </div>
       {saved.login && (
         <div className="flex items-center justify-between gap-2 text-xs text-muted-foreground">
-          <span>Password saved in your keyring</span>
+          <span>Password saved in your {KEYRING}</span>
           <Button variant="ghost" size="sm" className="h-7 text-muted-foreground" onClick={() => forget("login")}>
             Forget
           </Button>
@@ -127,7 +128,7 @@ function ProfileRow({ profile, onChanged }: { profile: Profile; onChanged: () =>
       )}
       {saved.key && (
         <div className="flex items-center justify-between gap-2 text-xs text-muted-foreground">
-          <span>Key passphrase saved in your keyring</span>
+          <span>Key passphrase saved in your {KEYRING}</span>
           <Button variant="ghost" size="sm" className="h-7 text-muted-foreground" onClick={() => forget("key")}>
             Forget
           </Button>
@@ -144,13 +145,16 @@ function ProfileRow({ profile, onChanged }: { profile: Profile; onChanged: () =>
       </button>
       {advanced && (
         <div className="grid min-w-0 grid-cols-[minmax(0,1fr)] gap-3 rounded-lg border p-3">
-          <div className="flex items-center justify-between gap-4">
-            <Label htmlFor={`dco-${profile.id}`} className="grid gap-1 font-normal">
-              <span className="text-[13.5px] font-medium">Data channel offload (DCO)</span>
-              <span className="text-xs leading-5 text-muted-foreground">Faster encryption in the kernel. Turn off if the connection misbehaves.</span>
-            </Label>
-            <Switch id={`dco-${profile.id}`} checked={dco} onCheckedChange={setDco} />
-          </div>
+          {/* macOS's kernel has no DCO. */}
+          {!isMac && (
+            <div className="flex items-center justify-between gap-4">
+              <Label htmlFor={`dco-${profile.id}`} className="grid gap-1 font-normal">
+                <span className="text-[13.5px] font-medium">Data channel offload (DCO)</span>
+                <span className="text-xs leading-5 text-muted-foreground">Faster encryption in the kernel. Turn off if the connection misbehaves.</span>
+              </Label>
+              <Switch id={`dco-${profile.id}`} checked={dco} onCheckedChange={setDco} />
+            </div>
+          )}
           <div className="grid gap-1.5">
             <Label htmlFor={`extra-${profile.id}`} className="text-[13.5px] font-medium">
               Extra options
@@ -294,6 +298,7 @@ export function SettingsDialog({
   prefs,
   onPrefsChange,
   network,
+  onShowNetworkName,
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
@@ -311,6 +316,7 @@ export function SettingsDialog({
   prefs: Prefs;
   onPrefsChange: (p: Prefs) => void;
   network: Network | null;
+  onShowNetworkName: () => void;
 }) {
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
@@ -379,7 +385,13 @@ export function SettingsDialog({
           </TabsContent>
           <TabsContent value="about">
             <ScrollFade className="scroll-gutter grid max-h-[calc(100vh-15rem)] gap-5 overflow-y-auto">
-              <GeneralSettings prefs={prefs} onChange={onPrefsChange} profiles={profiles} network={network} />
+              <GeneralSettings
+                prefs={prefs}
+                onChange={onPrefsChange}
+                profiles={profiles}
+                network={network}
+                onShowNetworkName={onShowNetworkName}
+              />
               <div className="border-t pt-1">
                 <AboutView u={updates} />
               </div>

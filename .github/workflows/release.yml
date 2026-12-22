@@ -1,14 +1,16 @@
 name: Release
 
 # Push a tag like v0.2.0 (scripts/release.sh does it) to build, test, sign
-# and publish the Linux packages. Installed apps find them through the
+# and publish the packages. Installed apps find them through the
 # GitHub Releases API.
 #
 #   .deb  amd64, arm64   Ubuntu 22.04+, Debian 12+, Mint, Pop!_OS
 #   .rpm  x86_64, aarch64  Fedora, openSUSE Tumbleweed
 #   .pkg.tar.zst  x86_64  Arch, Manjaro, EndeavourOS (+ its PKGBUILD)
+#   .pkg  arm64  macOS 26+ (see macos.yml)
 #
-# Every package is installed in a fresh container of each distro first;
+# Every package is installed in a fresh container of each distro (or on a
+# Mac) first;
 # nothing is published unless all of them pass. Pushes to main that touch
 # packaging run the same build and tests without publishing.
 
@@ -183,10 +185,16 @@ jobs:
           fi
           cat log.txt
 
+  macos:
+    name: macOS
+    # CI runs it for other pushes.
+    if: github.ref_type == 'tag'
+    uses: ./.github/workflows/macos.yml
+
   publish:
     name: Publish
     if: github.ref_type == 'tag'
-    needs: [build, test]
+    needs: [build, test, macos]
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v5
@@ -221,11 +229,11 @@ jobs:
           minisign="$RUNNER_TEMP/minisign-linux/x86_64/minisign"
           umask 077
           printf '%s\n' "$MINISIGN_SECRET_KEY" > "$RUNNER_TEMP/minisign.key"
-          for f in out/*.deb out/*.rpm out/*.pkg.tar.zst; do
+          for f in out/*.deb out/*.rpm out/*.pkg.tar.zst out/*.pkg; do
             "$minisign" -S -s "$RUNNER_TEMP/minisign.key" -m "$f" -t "portal $VERSION $(basename "$f")"
           done
           rm -f "$RUNNER_TEMP/minisign.key"
-          for f in out/*.deb out/*.rpm out/*.pkg.tar.zst; do
+          for f in out/*.deb out/*.rpm out/*.pkg.tar.zst out/*.pkg; do
             "$minisign" -V -p packaging/update-key.pub -m "$f"
           done
           (cd out && sha256sum * > SHA256SUMS)

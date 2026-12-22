@@ -34,6 +34,11 @@
   --warning: oklch(0.769 0.188 70.08);
 }
 
+/* macOS rounds the window and draws its edge. */
+:root.mac {
+  --window-radius: 0px;
+}
+
 @theme inline {
   --font-sans: "Geist Variable", "Geist", ui-sans-serif, system-ui, sans-serif;
   --font-mono: "Geist Mono Variable", "Geist Mono", ui-monospace, monospace;

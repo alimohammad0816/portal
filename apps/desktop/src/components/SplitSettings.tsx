@@ -11,6 +11,7 @@ import { ScrollFade } from "@/components/ui/scroll-fade";
 import { Switch } from "@/components/ui/switch";
 import { api, errorText, type InstalledApp, type Settings, type SplitSettings as Split, type Status } from "@/lib/api";
 import { groupHosts, hostKind } from "@/lib/hosts";
+import { isMac } from "@/lib/platform";
 import { cn } from "@/lib/utils";
 
 const COUNTRIES: Record<string, string> = {
@@ -313,13 +314,13 @@ export function SplitSettings({
           <span className="text-xs leading-5 text-muted-foreground">
             {status.split_active
               ? `On${status.split_processes ? ` · ${status.split_processes} processes split` : ""}. Changes apply live.`
-              : "Choose apps and sites that skip the VPN, or the only ones that use it."}
+              : `Choose ${isMac ? "sites" : "apps and sites"} that skip the VPN, or the only ones that use it.`}
           </span>
         </Label>
         <Switch id="split-on" checked={split.enabled} onCheckedChange={(v) => set({ enabled: v })} />
       </div>
 
-      {status.split_active && <ApplyBar pending={status.split_pending} />}
+      {status.split_active && !isMac && <ApplyBar pending={status.split_pending} />}
 
       <div className={cn("grid gap-3", !split.enabled && "pointer-events-none opacity-45")}>
         <div role="radiogroup" aria-label="Split mode" className="grid grid-cols-2 gap-2">
@@ -337,37 +338,41 @@ export function SplitSettings({
           />
         </div>
 
-        <Section
-          title="Apps"
-          count={split.apps.length}
-          hint={exclude ? "These apps skip the VPN." : "Only these apps use the VPN."}
-          action={
-            <Button size="sm" variant="outline" onClick={() => setPickerOpen(true)}>
-              <Plus />
-              Add app
-            </Button>
-          }
-        >
-          {split.apps.length === 0 ? (
-            <p className="text-xs text-dim">No apps yet.</p>
-          ) : (
-            <ScrollFade className="-mx-1 grid max-h-[176px] overflow-y-auto px-1">
-              {split.apps.map((a) => (
-                <div key={a.path} className="flex items-center gap-3 rounded-lg py-1">
-                  <AppGlyph name={a.name} />
-                  <span className="flex min-w-0 flex-1 flex-col">
-                    <span className="truncate text-[13.5px] font-medium">{a.name}</span>
-                    <span className="truncate font-mono text-[12px] text-dim">{a.path}</span>
-                  </span>
-                  <RemoveButton label={`Remove ${a.name}`} onClick={() => set({ apps: split.apps.filter((x) => x.path !== a.path) })} />
-                </div>
-              ))}
-            </ScrollFade>
-          )}
-          <p className="text-[12px] leading-4 text-dim">
-            Or start any program this way: <span className="selectable font-mono text-muted-foreground">portal bypass -- firefox</span>
-          </p>
-        </Section>
+        {/* macOS offers no way to tell apps apart without a paid developer
+            account; see the README. */}
+        {!isMac && (
+          <Section
+            title="Apps"
+            count={split.apps.length}
+            hint={exclude ? "These apps skip the VPN." : "Only these apps use the VPN."}
+            action={
+              <Button size="sm" variant="outline" onClick={() => setPickerOpen(true)}>
+                <Plus />
+                Add app
+              </Button>
+            }
+          >
+            {split.apps.length === 0 ? (
+              <p className="text-xs text-dim">No apps yet.</p>
+            ) : (
+              <ScrollFade className="-mx-1 grid max-h-[176px] overflow-y-auto px-1">
+                {split.apps.map((a) => (
+                  <div key={a.path} className="flex items-center gap-3 rounded-lg py-1">
+                    <AppGlyph name={a.name} />
+                    <span className="flex min-w-0 flex-1 flex-col">
+                      <span className="truncate text-[13.5px] font-medium">{a.name}</span>
+                      <span className="truncate font-mono text-[12px] text-dim">{a.path}</span>
+                    </span>
+                    <RemoveButton label={`Remove ${a.name}`} onClick={() => set({ apps: split.apps.filter((x) => x.path !== a.path) })} />
+                  </div>
+                ))}
+              </ScrollFade>
+            )}
+            <p className="text-[12px] leading-4 text-dim">
+              Or start any program this way: <span className="selectable font-mono text-muted-foreground">portal bypass -- firefox</span>
+            </p>
+          </Section>
+        )}
 
         <Section
           title="Sites and IP ranges"

@@ -180,11 +180,7 @@ pub async fn download(
         progress(bytes.len() as u64, total);
     }
 
-    let dir = std::env::var_os("XDG_CACHE_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))
-        .unwrap_or_else(std::env::temp_dir)
-        .join("portal");
+    let dir = cache_dir();
     tokio::fs::create_dir_all(&dir)
         .await
         .map_err(|e| e.to_string())?;
@@ -194,4 +190,21 @@ pub async fn download(
         .await
         .map_err(|e| e.to_string())?;
     Ok((path, sig))
+}
+
+#[cfg(target_os = "linux")]
+fn cache_dir() -> PathBuf {
+    std::env::var_os("XDG_CACHE_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))
+        .unwrap_or_else(std::env::temp_dir)
+        .join("portal")
+}
+
+#[cfg(target_os = "macos")]
+fn cache_dir() -> PathBuf {
+    std::env::var_os("HOME")
+        .map(|h| PathBuf::from(h).join("Library/Caches"))
+        .unwrap_or_else(std::env::temp_dir)
+        .join("io.github.alimohammad0816.Portal")
 }

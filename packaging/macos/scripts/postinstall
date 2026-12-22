@@ -1,0 +1,29 @@
+#!/bin/sh
+set -e
+label=io.github.alimohammad0816.Portal.Daemon
+dir=/Library/PrivilegedHelperTools/io.github.alimohammad0816.Portal
+plist=/Library/LaunchDaemons/$label.plist
+
+# The log names servers and networks: administrators only.
+touch /var/log/portald.log
+chown root:admin /var/log/portald.log
+chmod 640 /var/log/portald.log
+
+# The `portal` command, unless something else has that name.
+if [ ! -e /usr/local/bin/portal ] || [ -L /usr/local/bin/portal ]; then
+  mkdir -p /usr/local/bin
+  ln -sfn "$dir/portal" /usr/local/bin/portal
+fi
+
+/bin/launchctl enable "system/$label"
+# The old service may take a moment to go.
+for i in 1 2 3 4 5 6 7 8 9 10; do
+  if /bin/launchctl bootstrap system "$plist" 2>/dev/null; then
+    exit 0
+  fi
+  if /bin/launchctl print "system/$label" >/dev/null 2>&1 && [ "$i" -gt 5 ]; then
+    break
+  fi
+  sleep 2
+done
+/bin/launchctl kickstart "system/$label"

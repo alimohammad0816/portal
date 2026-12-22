@@ -4,7 +4,7 @@
 //! publishes changes.
 
 use std::collections::{HashMap, VecDeque};
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
@@ -27,6 +27,7 @@ use crate::firewall::{self, Firewall, Plan};
 use crate::gateway::Gateway;
 use crate::profiles::{ProfileStore, write_private};
 use crate::split::dnsproxy::{self, Proxy, ProxyConfig, SharedLearned, Sink};
+use crate::split::net::Side;
 use crate::split::{Link, Split, geoip};
 
 const LOG_LINES: usize = 500;
@@ -43,8 +44,8 @@ pub enum Notice {
 
 /// How the manager touches the system.
 pub struct Platform {
-    /// Load nftables rules, configure systemd-resolved and routing. Off in
-    /// session (development) mode, where we aren't root.
+    /// Load firewall rules, configure DNS and routing. Off in session
+    /// (development) mode, where we aren't root.
     pub system: bool,
     pub settings_path: PathBuf,
     /// Where country IP lists are cached.
@@ -373,7 +374,13 @@ impl Manager {
                     upstream_port: 53,
                     filter: self.filter.clone(),
                 };
-                match Proxy::start(dnsproxy::LISTEN, config, Sink::Nft, self.learned.clone()) {
+                let started =
+                    crate::split::net::claim_loopback(dnsproxy::LISTEN.ip().to_owned().into())
+                        .and_then(|()| {
+                            let listen = SocketAddr::V4(dnsproxy::LISTEN);
+                            Proxy::start(listen, config, Sink::System, self.learned.clone())
+                        });
+                match started {
                     Ok(p) => {
                         self.dns_proxy = Some(Arc::new(p));
                         true
@@ -530,12 +537,12 @@ impl Manager {
             self.push_log("Proxy gateway: no LAN address to listen on.".into());
             return;
         };
-        let mark = if self.split.mode() == Some(SplitMode::Include) {
-            crate::split::net::MARK_TUNNEL
+        let side = if self.split.mode() == Some(SplitMode::Include) {
+            Side::Tunnel
         } else {
-            0
+            Side::Default
         };
-        match Gateway::start(ip, port, mark) {
+        match Gateway::start(ip, port, side) {
             Ok(g) => {
                 self.status.proxy_address = Some(g.addr.to_string());
                 self.gateway = Some(g);
@@ -633,7 +640,7 @@ impl Manager {
         self.last_bytes = None;
         self.blocked_after_drop = false;
         self.pushed = (Vec::new(), Vec::new());
-        self.dns_ready = false;
+        self.drop_dns();
         self.session_include = wants_include(&self.settings);
         self.status = Status {
             state: ConnState::Connecting,
@@ -782,6 +789,9 @@ impl Manager {
         self.user_stopped = true;
         self.split.stop();
         self.stop_proxy();
+        if self.platform.system {
+            crate::dns::reset();
+        }
         self.refresh_split_status();
         self.status.state = ConnState::Disconnecting;
         self.publish();
@@ -795,6 +805,7 @@ impl Manager {
         }
         self.split.stop();
         self.stop_proxy();
+        self.drop_dns();
         if self.settings.firewall != FirewallMode::Always {
             self.firewall.clear();
         }
@@ -847,12 +858,21 @@ impl Manager {
         }
     }
 
+    /// The tunnel's DNS is gone, or about to go.
+    fn drop_dns(&mut self) {
+        self.dns_ready = false;
+        if self.platform.system {
+            crate::dns::reset();
+        }
+    }
+
     /// Point DNS at the tunnel (or at the split DNS proxy). Runs in the
     /// background and reports back through the event channel.
     fn apply_dns(&mut self) {
         let servers = self.vpn_dns();
         let search = self.pushed.1.clone();
         let (seq, events, system) = (self.seq, self.events.clone(), self.platform.system);
+        let epoch = crate::dns::epoch();
         let proxy = self.dns_proxy.as_ref().map(|p| p.addr.ip());
         let split_mode = self.split.mode();
         let blocking = self.settings.blocking.active();
@@ -868,7 +888,7 @@ impl Manager {
         .routing_domains();
         if servers.is_empty() && proxy.is_none() {
             self.push_log("The server didn't push DNS servers; using the system's DNS.".into());
-            self.dns_ready = false;
+            self.drop_dns();
             self.status.dns_servers.clear();
             return;
         }
@@ -901,7 +921,7 @@ impl Manager {
                         default_route: true,
                     },
                 };
-                crate::dns::configure(TUNNEL_IFACE, &cfg)
+                crate::dns::configure(TUNNEL_IFACE, &cfg, epoch)
                     .await
                     .map_err(|e| format!("{e:#}"))
             } else {
@@ -1002,7 +1022,7 @@ impl Manager {
                         // and routes are rebuilt when the tunnel is back.
                         self.status.state = ConnState::Connecting;
                         self.status.connected_since = None;
-                        self.dns_ready = false;
+                        self.drop_dns();
                         self.split.stop();
                         self.stop_proxy();
                         self.refresh_split_status();
@@ -1122,7 +1142,7 @@ impl Manager {
                 self.split.stop();
                 self.stop_proxy();
                 self.refresh_split_status();
-                self.dns_ready = false;
+                self.drop_dns();
                 let keep = std::mem::take(&mut self.status);
                 self.status = Status {
                     state: ConnState::NeedsCredentials,
@@ -1146,7 +1166,7 @@ impl Manager {
                     })
                 });
                 self.blocked_after_drop = dropped && self.settings.firewall == FirewallMode::Auto;
-                self.dns_ready = false;
+                self.drop_dns();
                 self.status = Status {
                     state: ConnState::Disconnected,
                     profile_id: self.status.profile_id.take(),

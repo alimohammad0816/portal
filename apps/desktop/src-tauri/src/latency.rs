@@ -10,6 +10,12 @@ use tokio::net::TcpStream;
 use tokio::process::Command;
 
 const TIMEOUT: Duration = Duration::from_secs(2);
+/// The same for `ping -W`: seconds, but milliseconds on macOS.
+const WAIT: &str = if cfg!(target_os = "macos") {
+    "2000"
+} else {
+    "2"
+};
 
 pub async fn probe(host: &str, port: u16, proto: &str) -> Option<u32> {
     if host.is_empty() || host.starts_with('-') || host.len() > 253 {
@@ -35,7 +41,7 @@ async fn icmp(host: &str) -> Option<u32> {
     let out = tokio::time::timeout(
         TIMEOUT + Duration::from_millis(500),
         Command::new("ping")
-            .args(["-c", "1", "-n", "-W", "2", "--", host])
+            .args(["-c", "1", "-n", "-W", WAIT, "--", host])
             .output(),
     )
     .await

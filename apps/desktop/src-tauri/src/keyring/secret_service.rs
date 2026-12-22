@@ -7,32 +7,15 @@
 
 use std::collections::HashMap;
 
-use serde::{Deserialize, Serialize};
 use zbus::zvariant::{ObjectPath, OwnedObjectPath, OwnedValue, Value};
 use zbus::{Connection, Proxy};
+
+use super::Saved;
 
 const SERVICE: &str = "org.freedesktop.secrets";
 const PATH: &str = "/org/freedesktop/secrets";
 const DEFAULT_COLLECTION: &str = "/org/freedesktop/secrets/aliases/default";
 const APP: &str = "io.github.alimohammad0816.Portal";
-
-/// Keyring entries: a profile's sign-in, its private key passphrase, and
-/// the connection proxy's sign-in (shared by all profiles).
-pub fn login_slot(profile: &str) -> String {
-    profile.to_string()
-}
-
-pub fn key_slot(profile: &str) -> String {
-    format!("{profile}:key")
-}
-
-pub const PROXY_SLOT: &str = "connection-proxy";
-
-#[derive(Serialize, Deserialize, Clone)]
-pub struct Saved {
-    pub username: String,
-    pub password: String,
-}
 
 type Secret = (OwnedObjectPath, Vec<u8>, Vec<u8>, String);
 
@@ -167,31 +150,4 @@ pub async fn has(profile: &str) -> bool {
     let r: zbus::Result<(Vec<OwnedObjectPath>, Vec<OwnedObjectPath>)> =
         svc.call("SearchItems", &(attributes(profile),)).await;
     matches!(r, Ok((u, l)) if !u.is_empty() || !l.is_empty())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Round trip against the real keyring of the session running the
-    /// tests: `cargo test -p portal-desktop -- --ignored keyring`.
-    #[tokio::test]
-    #[ignore]
-    async fn keyring_round_trip() {
-        let id = "test-profile-delete-me";
-        let saved = Saved {
-            username: "alice".into(),
-            password: "p@ss \"w\"".into(),
-        };
-        save(id, "test", &saved).await.unwrap();
-        assert!(has(id).await);
-        let back = load(id).await.unwrap().unwrap();
-        assert_eq!(
-            (back.username.as_str(), back.password.as_str()),
-            ("alice", "p@ss \"w\"")
-        );
-        forget(id).await.unwrap();
-        assert!(!has(id).await);
-        assert!(load(id).await.unwrap().is_none());
-    }
 }

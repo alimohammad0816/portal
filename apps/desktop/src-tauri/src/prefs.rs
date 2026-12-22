@@ -1,6 +1,6 @@
 //! Per-user app preferences: starting on login, connecting automatically,
 //! trusted networks. Stored as JSON in the app's config directory; the
-//! login item is a standard XDG autostart entry.
+//! login item is a standard XDG autostart entry, or a launch agent on macOS.
 
 use std::path::PathBuf;
 
@@ -15,8 +15,7 @@ pub struct Prefs {
     pub connect_on_launch: bool,
     /// Connect whenever you join a network that isn't trusted.
     pub auto_connect_untrusted: bool,
-    /// NetworkManager connection names (Wi-Fi network names) that don't
-    /// need the VPN.
+    /// Connection names (Wi-Fi network names) that don't need the VPN.
     pub trusted_networks: Vec<String>,
     /// Profile for automatic connections; `None` means the last one used.
     pub auto_profile: Option<String>,
@@ -37,6 +36,29 @@ impl Default for Prefs {
     }
 }
 
+#[cfg(target_os = "macos")]
+fn library() -> PathBuf {
+    std::env::var_os("HOME")
+        .map(|h| PathBuf::from(h).join("Library"))
+        .unwrap_or_else(|| PathBuf::from("/tmp"))
+}
+
+#[cfg(target_os = "macos")]
+fn prefs_path() -> PathBuf {
+    library()
+        .join("Application Support")
+        .join("io.github.alimohammad0816.Portal")
+        .join("prefs.json")
+}
+
+#[cfg(target_os = "macos")]
+fn autostart_path() -> PathBuf {
+    library()
+        .join("LaunchAgents")
+        .join("io.github.alimohammad0816.Portal.plist")
+}
+
+#[cfg(target_os = "linux")]
 fn config_dir() -> PathBuf {
     std::env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
@@ -44,10 +66,12 @@ fn config_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("/tmp"))
 }
 
+#[cfg(target_os = "linux")]
 fn prefs_path() -> PathBuf {
     config_dir().join("portal").join("prefs.json")
 }
 
+#[cfg(target_os = "linux")]
 fn autostart_path() -> PathBuf {
     config_dir()
         .join("autostart")
@@ -81,14 +105,44 @@ fn set_autostart(on: bool) -> Result<(), String> {
         return Ok(());
     }
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    let entry = format!(
-        "[Desktop Entry]\nType=Application\nName=Portal\nComment=Start the Portal VPN client in the tray\nExec={} --hidden\nIcon=portal-desktop\nTerminal=false\nX-GNOME-Autostart-enabled=true\nX-GNOME-Autostart-Delay=2\n",
-        exe.display()
-    );
+    let entry = login_item(&exe);
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     }
     std::fs::write(&path, entry).map_err(|e| e.to_string())
+}
+
+#[cfg(target_os = "linux")]
+fn login_item(exe: &std::path::Path) -> String {
+    format!(
+        "[Desktop Entry]\nType=Application\nName=Portal\nComment=Start the Portal VPN client in the tray\nExec={} --hidden\nIcon=portal-desktop\nTerminal=false\nX-GNOME-Autostart-enabled=true\nX-GNOME-Autostart-Delay=2\n",
+        exe.display()
+    )
+}
+
+#[cfg(target_os = "macos")]
+fn login_item(exe: &std::path::Path) -> String {
+    let exe = exe
+        .display()
+        .to_string()
+        .replace('&', "&amp;")
+        .replace('<', "&lt;");
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>io.github.alimohammad0816.Portal</string>
+  <key>AssociatedBundleIdentifiers</key><string>io.github.alimohammad0816.Portal</string>
+  <key>ProgramArguments</key>
+  <array><string>{exe}</string><string>--hidden</string></array>
+  <key>RunAtLoad</key><true/>
+  <key>ProcessType</key><string>Interactive</string>
+  <key>LimitLoadToSessionType</key><string>Aqua</string>
+</dict>
+</plist>
+"#
+    )
 }
 
 #[cfg(test)]

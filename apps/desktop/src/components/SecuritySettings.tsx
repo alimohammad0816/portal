@@ -5,6 +5,7 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Switch } from "@/components/ui/switch";
 import { api, type FirewallMode, type ProxyKind, type Settings, type Status } from "@/lib/api";
+import { KEYRING } from "@/lib/platform";
 import { cn } from "@/lib/utils";
 
 export function Choice({
@@ -222,8 +223,8 @@ export function ConnectionProxySettings({ settings, onChange }: { settings: Sett
             title="Proxy needs a password"
             description={
               cp.auth && savedLogin
-                ? "Your proxy sign-in is saved in your keyring."
-                : "You'll be asked for it when connecting; it's kept in your keyring, not by the service."
+                ? `Your proxy sign-in is saved in your ${KEYRING}.`
+                : `You'll be asked for it when connecting; it's kept in your ${KEYRING}, not by the service.`
             }
             checked={cp.auth}
             onChange={(v) => save({ kind: shownKind, auth: v })}

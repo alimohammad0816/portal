@@ -1,6 +1,6 @@
 # Portal
 
-An OpenVPN client for Linux with the conveniences of commercial VPN apps:
+An OpenVPN client for Linux and macOS (Apple Silicon) with the conveniences of commercial VPN apps:
 import your own `.ovpn` profiles, switch locations in one click, and use
 split tunneling and a kill switch that apply without reconnecting.
 
@@ -17,7 +17,8 @@ crates/portal-core    shared types, D-Bus contract, .ovpn parser and sanitizer
 crates/portald        privileged daemon: runs OpenVPN, exposes io.github.alimohammad0816.Portal.Daemon1
 crates/portal-cli     `portal` command-line client
 apps/desktop          Tauri 2 + React + shadcn/ui desktop app (src-tauri is the Rust side)
-packaging             systemd unit, D-Bus policy, polkit actions
+packaging             systemd unit, D-Bus policy, polkit actions, macOS package
+Casks                 Homebrew cask (this repository is its own tap)
 scripts               dev install script
 ```
 
@@ -25,6 +26,9 @@ scripts               dev install script
 desktop app / portal CLI  ──D-Bus (polkit)──►  portald (root, systemd)
                                                  └─ openvpn  ◄─ management socket
 ```
+
+On macOS the same interface runs over a socket of the daemon's own, see
+[macOS](#macos-1).
 
 The GUI never runs as root. `portald` drives `openvpn` over its management
 socket (state, traffic counters, credential prompts, logs) and broadcasts
@@ -43,7 +47,7 @@ checks apply to a profile's extra options.
 ## Sign-in
 
 Everything a server or profile can ask for is supported, and each secret
-can be saved in your keyring:
+can be saved in your keyring (the Keychain on macOS):
 
 - username and password, with a static one-time code (`static-challenge`);
 - a passphrase for an encrypted private key (asked up front when the key is
@@ -123,6 +127,8 @@ portal connect de-fra
 
 ## Install
 
+### Linux
+
 Every release has packages for amd64 (x86_64) and arm64 (aarch64). They
 need systemd with systemd-resolved, and glibc 2.35 or newer.
 
@@ -146,6 +152,56 @@ There's no AppImage, Flatpak or Snap: Portal needs a root service,
 D-Bus and polkit policies and firewall access, which those formats can't
 install.
 
+### macOS
+
+Portal runs on Macs with Apple Silicon (M1 and later) and macOS 26 or
+newer. With [Homebrew](https://brew.sh):
+
+```bash
+brew tap alimohammad0816/portal https://github.com/alimohammad0816/portal
+```
+
+```bash
+brew install --cask alimohammad0816/portal/portal
+```
+
+Without Homebrew, in Terminal:
+
+```bash
+curl -fLo ~/Downloads/portal.pkg https://github.com/alimohammad0816/portal/releases/latest/download/portal-macos-arm64.pkg && sudo installer -pkg ~/Downloads/portal.pkg -target /
+```
+
+The package isn't signed with an Apple developer certificate, so macOS
+refuses to open one downloaded with a browser. If you did that, open it
+once, then allow it under System Settings › Privacy & Security › **Open
+Anyway**. The two ways above don't need this.
+
+It contains the app, the `portal` command, the `portald` service and an
+OpenVPN of its own; nothing else is needed. Updates install from the app,
+as on Linux. After one, macOS may ask whether Portal may use the passwords
+it saved in the Keychain, because without that certificate it can't tell
+that the new version is the same app: choose **Always Allow**.
+
+Removing: `brew uninstall --cask portal` (add `--zap` for profiles and
+settings too), or without Homebrew:
+
+```bash
+sudo "/Library/PrivilegedHelperTools/io.github.alimohammad0816.Portal/uninstall.sh"
+```
+
+It keeps the profiles in `/var/db/portald`; `--purge` removes them as well.
+
+Not available on macOS:
+
+- **Split tunneling by app**, and `portal bypass`. macOS only lets a network
+  extension tell apps apart, and those need a paid Apple developer account.
+  Domains, IP ranges and countries work.
+- **Apply** for open connections: added and removed rules both take effect
+  right away, and connections that end up on the wrong side are reset.
+- **Data channel offload (DCO)**: macOS's kernel doesn't have it.
+- **Bridged (`tap`) profiles**.
+- The GNOME quick settings tile; Portal sits in the menu bar instead.
+
 ## Releases and updates
 
 `.github/workflows/release.yml` runs on every `v*` tag. It builds the
@@ -157,14 +213,21 @@ them pass does it sign the packages with minisign and publish them with
 `SHA256SUMS` as a GitHub release. Pushes to `main` that touch packaging run
 the same builds and tests without publishing.
 
+The macOS package is built by `.github/workflows/macos.yml` on an Apple
+Silicon runner, with OpenVPN and its libraries built from their pinned
+sources. `packaging/ci/macos-test.sh` then installs it on macOS 26,
+connects to an OpenVPN server on the same machine, and checks DNS, the kill
+switch, split tunneling, recovery after a crash, and that disconnecting and
+uninstalling leave nothing behind.
+
 Each package records its format in `/usr/lib/portal/package-format`. The
 app checks the latest release every few hours (it can be turned off under
 Settings › General), shows an **Update** button, downloads the package for
 its own format and architecture as the user, and passes it to `portald`.
-The service installs it with apt, dnf, zypper or pacman, only when it is
+The service installs it with apt, dnf, zypper, pacman or `installer`, only when it is
 signed with the release key in `packaging/update-key.pub`, is named
 `portal`, and is newer than what's installed. The install runs in its own
-systemd unit, so it survives the service restarting itself.
+systemd unit (or session, on macOS), so it survives the service restarting itself.
 
 To publish a version:
 
@@ -280,11 +343,41 @@ The routing tests run against the real kernel in a throwaway network
 namespace:
 
 ```bash
-cargo test -p portald --no-run && unshare -rn target/debug/deps/portald-* --ignored --test-threads=1 net::tests::netns
+cargo test -p portald --no-run && unshare -rn target/debug/deps/portald-* --ignored --test-threads=1 net::linux::tests::netns
 ```
 
 `netns_excluded_domain_stays_outside` runs the whole chain and also creates
 a cgroup, so it needs real root (as in CI): `sudo unshare -n … netns`.
+
+## macOS
+
+The daemon, its interface and the settings are the same; what touches the
+system differs (`macos.rs`, `pf.rs` and `scutil.rs` next to their Linux
+counterparts):
+
+- **Service**: `portald` runs as root under launchd and listens on
+  `/var/run/portald.sock`. The kernel tells it which user connects: the one
+  at the screen, administrators and root may control the VPN, others only
+  see its status. It logs to `/var/log/portald.log`.
+- **Firewall**: one anchor of the packet filter, `com.apple/000.portal`,
+  which the stock `/etc/pf.conf` already evaluates, so no system file
+  changes. The daemon and OpenVPN run with a group id of their own (5470),
+  which is how the rules know their traffic. The tunnel is `utun147`.
+- **DNS**: one entry in the system's dynamic store that answers for every
+  name while connected (for the listed names in Only listed mode). Removing
+  it restores what was there.
+- **Split tunneling**: every listed network and looked-up address gets a
+  route through the physical gateway (into the tunnel in Only listed mode).
+  Routes disappear with their network, so the packet filter also refuses
+  excluded destinations on the tunnel; the routes are put back when the
+  network changes. Plain DNS lookups to other servers are redirected to the
+  forwarder, as on Linux.
+
+To see what is in force:
+
+```bash
+sudo pfctl -a com.apple/000.portal -s rules
+```
 
 ## Blocking
 
@@ -321,13 +414,15 @@ protection on.
 ## Everyday conveniences
 
 - **Saved passwords** live in your keyring (GNOME Keyring, KWallet, ...)
-  through the Secret Service API. The app hands them straight to the
+  through the Secret Service API, or in the macOS Keychain. The app hands them straight to the
   service; they never reach the web view. A password the server rejects is
   forgotten, so the next attempt asks again.
 - **Start at login, connect on start, connect on untrusted networks.**
-  Portal watches NetworkManager's primary connection; joining a network
+  Portal watches the primary network connection; joining a network
   that isn't on your trusted list connects the last (or chosen) location.
-  Profiles with one-time codes still ask.
+  Profiles with one-time codes still ask. macOS shows Wi-Fi names only to
+  apps that may use your location, so Portal asks for that when you want to
+  trust a Wi-Fi network; without it, every Wi-Fi network is untrusted.
 - **Exit location on the map**, from ipwho.is through the tunnel (can be
   turned off).
 - **Proxy gateway**: one port on your LAN address speaking SOCKS5 and HTTP,

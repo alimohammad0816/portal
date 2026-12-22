@@ -243,6 +243,7 @@ export const defaultPrefs: Prefs = {
 };
 
 export interface Network {
+  /** Empty when macOS hides the Wi-Fi name. */
   name: string;
   wireless: boolean;
 }

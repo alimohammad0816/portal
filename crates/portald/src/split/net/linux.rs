@@ -30,6 +30,7 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::task::JoinHandle;
 use tracing::debug;
 
+use super::{Direct, Side, Spec};
 use crate::firewall::LAN_V6;
 
 pub const TABLE: &str = "portalsplit";
@@ -300,8 +301,64 @@ pub fn run_nft(script: &str) -> Result<()> {
     Ok(())
 }
 
-pub async fn run_nft_async(script: String) -> Result<()> {
-    tokio::task::spawn_blocking(move || run_nft(&script)).await?
+/// Load the table and the routes for a fresh connection. On failure, call
+/// [`stop`] to clean up what was already done.
+pub fn start(spec: &Spec) -> Result<Direct> {
+    let table = TableSpec {
+        mode: spec.mode,
+        iface: spec.iface.clone(),
+        app_cgroup: Some(crate::split::apps::CGROUP.into()),
+        daemon_cgroup: spec.daemon_cgroup.clone(),
+        // Asked for now: nft refuses a cgroup that doesn't exist.
+        resolver_cgroup: crate::firewall::resolver_cgroup(),
+        capture_dns: spec.capture_dns,
+        static_v4: spec.static_v4.clone(),
+        static_v6: spec.static_v6.clone(),
+    };
+    run_nft(&table_script(&table))?;
+    let direct = setup_routing(spec.mode, &spec.iface, spec.server)?;
+    if spec.mode == SplitMode::Exclude {
+        set_direct_v6(direct.v6)?;
+    }
+    Ok(direct)
+}
+
+/// Remove the table, the rules and the routes.
+pub fn stop() -> Result<()> {
+    let r = run_nft(&delete_table_script());
+    clear_routing();
+    r
+}
+
+/// Replace the listed networks while connected.
+pub fn set_static(v4: &[String], v6: &[String]) -> Result<()> {
+    run_nft(&static_sets_script(v4, v6))
+}
+
+/// Split these addresses for so many seconds.
+pub fn add_dynamic(entries: &[(IpAddr, u32)]) -> Result<()> {
+    run_nft(&dynamic_script(entries))
+}
+
+/// Tell the rules whether split IPv6 traffic can leave directly.
+pub fn set_direct_v6(available: bool) -> Result<()> {
+    run_nft(&direct_v6_script(available))
+}
+
+/// All of 127.0.0.0/8 works without asking.
+pub fn claim_loopback(_ip: IpAddr) -> Result<()> {
+    Ok(())
+}
+
+/// Send a socket's traffic out on `side`, whatever the rules say about its
+/// destination.
+pub fn prepare_socket(socket: &socket2::Socket, _target: IpAddr, side: Side) -> Result<()> {
+    let mark = match side {
+        Side::Default => return Ok(()),
+        Side::Direct => MARK_DIRECT,
+        Side::Tunnel => MARK_TUNNEL,
+    };
+    socket.set_mark(mark).context("setting SO_MARK")
 }
 
 // ---------------------------------------------------------------- routing --
@@ -430,13 +487,6 @@ fn set_default(family: &str, table: u32, hop: &Hop) -> Result<()> {
     }
     args.extend(["dev", hop.dev.as_str(), "table", t.as_str()]);
     ip(&args).map(|_| ())
-}
-
-/// Which families can leave directly.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Direct {
-    pub v4: bool,
-    pub v6: bool,
 }
 
 /// Point the direct table's default routes at the physical network as it
@@ -800,8 +850,8 @@ pub mod tests {
     #[tokio::test]
     #[ignore]
     async fn netns_split_dns_routes_looked_up_names_outside() {
-        use super::super::dnsmsg::tests::{answer, query};
-        use super::super::dnsproxy::{Proxy, ProxyConfig, Sink};
+        use crate::split::dnsmsg::tests::{answer, query};
+        use crate::split::dnsproxy::{Proxy, ProxyConfig, Sink};
         use portal_core::split::{DomainList, Rule};
 
         fake_network(true);
@@ -825,7 +875,7 @@ pub mod tests {
             let mut buf = vec![0u8; 512];
             loop {
                 let (n, from) = up.recv_from(&mut buf).await.unwrap();
-                let ip = if super::super::dnsmsg::question_name(&buf[..n])
+                let ip = if crate::split::dnsmsg::question_name(&buf[..n])
                     .unwrap()
                     .ends_with(".ir")
                 {
@@ -847,7 +897,13 @@ pub mod tests {
             direct_v6: true,
             upstream_port: port,
         };
-        let proxy = Proxy::start("127.0.0.153:0", cfg, Sink::Nft, Default::default()).unwrap();
+        let proxy = Proxy::start(
+            "127.0.0.153:0".parse().unwrap(),
+            cfg,
+            Sink::System,
+            Default::default(),
+        )
+        .unwrap();
         let client = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         client.connect(proxy.addr).await.unwrap();
         let mut buf = vec![0u8; 512];
@@ -1018,7 +1074,7 @@ pub mod tests {
     #[tokio::test]
     #[ignore]
     async fn netns_direct_dns_lookups_reach_the_proxy() {
-        use super::super::dnsmsg::{self, tests as msg};
+        use crate::split::dnsmsg::{self, tests as msg};
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         fake_network(true);
@@ -1031,7 +1087,7 @@ pub mod tests {
             resolver_cgroup: crate::firewall::resolver_cgroup(),
             ..bare(SplitMode::Exclude)
         });
-        run_nft(&crate::firewall::ruleset(&crate::firewall::Plan {
+        run_nft(&crate::firewall::nft::ruleset(&crate::firewall::Plan {
             block: true,
             connected: true,
             dns_guard: true,

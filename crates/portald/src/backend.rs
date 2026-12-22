@@ -129,7 +129,7 @@ pub struct OpenVpn {
     pub binary: PathBuf,
     pub runtime_dir: PathBuf,
     /// OpenVPN 2.7+ runs its own DNS hook unless told not to; we configure
-    /// DNS through systemd-resolved ourselves.
+    /// DNS ourselves.
     pub disable_dns_updown: bool,
     /// OpenVPN 2.6+ knows `--disable-dco`.
     pub has_dco: bool,
@@ -166,6 +166,9 @@ impl Backend for OpenVpn {
         let dev_type = portal_core::ovpn::sanitize(&launch.config)
             .map(|p| p.dev_type)
             .unwrap_or_else(|_| "tun".into());
+        if cfg!(target_os = "macos") && dev_type == "tap" {
+            anyhow::bail!("This profile needs a bridged (tap) tunnel, which macOS doesn't have.");
+        }
         let config: PathBuf = self.runtime_dir.join(format!("session-{seq}.ovpn"));
 
         let mut cmd = Command::new(&self.binary);
@@ -173,6 +176,10 @@ impl Backend for OpenVpn {
         // Options after --config override the profile's: a fixed device
         // name lets the firewall and DNS find the tunnel.
         cmd.args(["--dev", TUNNEL_IFACE, "--dev-type", &dev_type]);
+        if cfg!(target_os = "macos") {
+            // Without this it takes the first free number.
+            cmd.args(["--dev-node", TUNNEL_IFACE]);
+        }
         if self.disable_dns_updown {
             cmd.args(["--dns-updown", "disable"]);
         }
@@ -270,8 +277,9 @@ impl Backend for OpenVpn {
                 }
             };
             // Killed: it couldn't remove its tunnel device (and the routes
-            // through it). A DCO device outlives the process otherwise.
-            if !clean {
+            // through it). A DCO device outlives the process otherwise. On
+            // macOS the device always goes with the process.
+            if !clean && cfg!(target_os = "linux") {
                 let _ = Command::new("ip")
                     .args(["link", "delete", TUNNEL_IFACE])
                     .stdout(Stdio::null())

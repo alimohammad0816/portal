@@ -1,20 +1,13 @@
-//! Which network we're on, from NetworkManager, so Portal can connect by
-//! itself on networks you haven't marked as trusted.
+//! Which network we're on, from NetworkManager.
 
 use futures_util::StreamExt;
-use serde::Serialize;
 use zbus::zvariant::OwnedObjectPath;
 use zbus::{Connection, Proxy};
 
+use super::Network;
+
 const NM: &str = "org.freedesktop.NetworkManager";
 const NM_PATH: &str = "/org/freedesktop/NetworkManager";
-
-#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
-pub struct Network {
-    /// Connection name; for Wi-Fi this is normally the network name.
-    pub name: String,
-    pub wireless: bool,
-}
 
 async fn primary(conn: &Connection) -> zbus::Result<Option<Network>> {
     let nm = Proxy::new(conn, NM, NM_PATH, NM).await?;
@@ -72,16 +65,5 @@ where
             last = now.clone();
             on_change(now).await;
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    /// Reads the real NetworkManager state: `cargo test -p portal-desktop -- --ignored network`.
-    #[tokio::test]
-    #[ignore]
-    async fn network_reads_primary_connection() {
-        let n = super::current().await;
-        eprintln!("primary network: {n:?}");
     }
 }

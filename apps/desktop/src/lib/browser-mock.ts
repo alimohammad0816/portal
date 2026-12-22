@@ -250,6 +250,7 @@ export const mockInvoke = async (cmd: string, args: Record<string, unknown> = {}
       prefs = args.prefs as Prefs;
       return prefs;
     case "current_network":
+    case "allow_network_names":
       return { name: "Home Wi-Fi", wireless: true };
     case "exit_info":
       await new Promise((r) => setTimeout(r, 400));

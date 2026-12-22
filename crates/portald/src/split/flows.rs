@@ -15,10 +15,14 @@
 use std::collections::HashSet;
 use std::net::IpAddr;
 use std::path::Path;
-use std::process::Command;
 
-use anyhow::{Context, Result, bail};
-use tracing::debug;
+use anyhow::Result;
+#[cfg(target_os = "linux")]
+use {
+    anyhow::{Context, bail},
+    std::process::Command,
+    tracing::debug,
+};
 
 /// An address or network from the static sets, for matching peers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -83,6 +87,7 @@ pub struct Sock {
     pub cgroup: String,
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn endpoint(s: &str) -> Option<(IpAddr, u16)> {
     let (addr, port) = s.rsplit_once(':')?;
     let addr = addr.trim_start_matches('[').trim_end_matches(']');
@@ -91,6 +96,7 @@ fn endpoint(s: &str) -> Option<(IpAddr, u16)> {
     Some((addr.parse().ok()?, port.parse().ok()?))
 }
 
+#[cfg(any(target_os = "linux", test))]
 /// Parse `ss -tuneH state established` output.
 pub fn parse_ss(text: &str) -> Vec<Sock> {
     text.lines()
@@ -113,6 +119,7 @@ pub fn parse_ss(text: &str) -> Vec<Sock> {
         .collect()
 }
 
+#[cfg(target_os = "linux")]
 pub fn established() -> Result<Vec<Sock>> {
     let out = Command::new("ss")
         .args(["-tuneH", "state", "established"])
@@ -122,6 +129,13 @@ pub fn established() -> Result<Vec<Sock>> {
         bail!("ss: {}", String::from_utf8_lossy(&out.stderr).trim());
     }
     Ok(parse_ss(&String::from_utf8_lossy(&out.stdout)))
+}
+
+/// On macOS the packet filter resets connections that ended up on the wrong
+/// side (see `firewall::pf`), so there's nothing to look for.
+#[cfg(target_os = "macos")]
+pub fn established() -> Result<Vec<Sock>> {
+    Ok(Vec::new())
 }
 
 /// Socket inodes held by the processes in `cgroup` (relative to the
@@ -185,6 +199,7 @@ pub fn select(socks: &[Sock], sel: &Selection) -> Vec<Sock> {
         .collect()
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn host(ip: IpAddr) -> String {
     match ip {
         IpAddr::V4(v4) => v4.to_string(),
@@ -192,6 +207,7 @@ fn host(ip: IpAddr) -> String {
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
 /// `ss` filter matching exactly these sockets.
 pub fn kill_filter(socks: &[Sock]) -> String {
     let parts: Vec<String> = socks
@@ -209,7 +225,14 @@ pub fn kill_filter(socks: &[Sock]) -> String {
     parts.join(" or ")
 }
 
+/// Never needed on macOS, see [`established`].
+#[cfg(target_os = "macos")]
+pub fn kill(_socks: &[Sock]) -> Result<()> {
+    Ok(())
+}
+
 /// Close the sockets; their apps see a reset and reconnect.
+#[cfg(target_os = "linux")]
 pub fn kill(socks: &[Sock]) -> Result<()> {
     for chunk in socks.chunks(32) {
         let out = Command::new("ss")
@@ -225,7 +248,14 @@ pub fn kill(socks: &[Sock]) -> Result<()> {
 }
 
 /// Make the next lookups go through the split DNS proxy again.
-pub fn flush_resolved() {
+#[cfg(target_os = "macos")]
+pub fn flush_dns_cache() {
+    crate::dns::flush_cache();
+}
+
+/// Make the next lookups go through the split DNS proxy again.
+#[cfg(target_os = "linux")]
+pub fn flush_dns_cache() {
     match Command::new("resolvectl").arg("flush-caches").output() {
         Ok(o) if o.status.success() => {}
         Ok(o) => debug!(

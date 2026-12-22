@@ -4,7 +4,7 @@
 
 use std::path::Path;
 
-/// Written by the package: `deb`, `rpm` or `arch`.
+/// Written by the Linux packages: `deb`, `rpm` or `arch`.
 pub const FORMAT_FILE: &str = "/usr/lib/portal/package-format";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -12,6 +12,8 @@ pub enum PackageFormat {
     Deb,
     Rpm,
     Arch,
+    /// macOS installer package, the only format there.
+    Pkg,
 }
 
 impl PackageFormat {
@@ -27,6 +29,9 @@ impl PackageFormat {
     /// The format this copy was installed as. Packages before 0.1.2 had
     /// no marker and were all .deb.
     pub fn installed() -> Self {
+        if cfg!(target_os = "macos") {
+            return Self::Pkg;
+        }
         Self::read(Path::new(FORMAT_FILE)).unwrap_or(Self::Deb)
     }
 
@@ -43,6 +48,7 @@ impl PackageFormat {
             (Self::Rpm, "x86_64") => ".x86_64.rpm",
             (Self::Rpm, "aarch64") => ".aarch64.rpm",
             (Self::Arch, "x86_64") => "-x86_64.pkg.tar.zst",
+            (Self::Pkg, "aarch64") => "-arm64.pkg",
             _ => return None,
         })
     }
@@ -53,6 +59,7 @@ impl PackageFormat {
             Self::Deb => "deb",
             Self::Rpm => "rpm",
             Self::Arch => "pkg.tar.zst",
+            Self::Pkg => "pkg",
         }
     }
 }
@@ -108,6 +115,11 @@ mod tests {
             Some(".aarch64.rpm")
         );
         assert_eq!(PackageFormat::Arch.asset_suffix("aarch64"), None);
+        assert_eq!(
+            PackageFormat::Pkg.asset_suffix("aarch64"),
+            Some("-arm64.pkg")
+        );
+        assert_eq!(PackageFormat::Pkg.asset_suffix("x86_64"), None);
         assert_eq!(PackageFormat::parse("rpm\n"), Some(PackageFormat::Rpm));
         assert_eq!(PackageFormat::parse("snap"), None);
     }

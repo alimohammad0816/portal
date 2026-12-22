@@ -54,6 +54,7 @@ import {
 import { isNewer } from "@/lib/version";
 import { formatDuration, formatRate } from "@/lib/format";
 import { countryLocation, homeLocation } from "@/lib/geo";
+import { isMac } from "@/lib/platform";
 import { cn } from "@/lib/utils";
 
 type ListTab = "all" | "favorites" | "recent";
@@ -517,9 +518,9 @@ export function App() {
   const error = notice ?? status.error;
 
   return (
-    <div className="relative flex h-full w-full flex-col overflow-hidden rounded-[var(--window-radius)] border bg-background">
+    <div className="relative flex h-full w-full flex-col overflow-hidden rounded-[var(--window-radius)] border bg-background [.mac_&]:border-0">
       {/* Title bar */}
-      <header data-tauri-drag-region className="flex h-[52px] shrink-0 items-center justify-between pr-2.5 pl-4">
+      <header data-tauri-drag-region className={cn("flex h-[52px] shrink-0 items-center justify-between pr-2.5 pl-4", isMac && "pl-[84px]")}>
         <div data-tauri-drag-region className="flex items-center gap-2.5">
           <Logo className="size-6" />
           <span data-tauri-drag-region className="text-sm font-semibold tracking-tight">
@@ -552,14 +553,16 @@ export function App() {
           <Button variant="ghost" size="icon" aria-label="Settings" onClick={() => openSettings("split")} className="text-muted-foreground">
             <SlidersHorizontal />
           </Button>
-          <button
-            type="button"
-            aria-label="Hide window"
-            onClick={() => inTauri && getCurrentWindow().hide()}
-            className="ml-1.5 flex size-6 cursor-pointer items-center justify-center rounded-full bg-accent text-muted-foreground hover:text-foreground"
-          >
-            <X className="size-3" strokeWidth={2.8} />
-          </button>
+          {!isMac && (
+            <button
+              type="button"
+              aria-label="Hide window"
+              onClick={() => inTauri && getCurrentWindow().hide()}
+              className="ml-1.5 flex size-6 cursor-pointer items-center justify-center rounded-full bg-accent text-muted-foreground hover:text-foreground"
+            >
+              <X className="size-3" strokeWidth={2.8} />
+            </button>
+          )}
         </div>
       </header>
 
@@ -786,6 +789,12 @@ export function App() {
         prefs={prefs}
         onPrefsChange={changePrefs}
         network={network}
+        onShowNetworkName={() =>
+          api
+            .allowNetworkNames()
+            .then(setNetwork)
+            .catch((e) => setNotice(errorText(e)))
+        }
         updates={{
           autoCheck,
           onAutoCheckChange: (on) => {

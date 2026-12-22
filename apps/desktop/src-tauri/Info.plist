@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>NSLocationUsageDescription</key>
+  <string>Portal reads the name of your Wi-Fi network, to tell trusted networks from others. It doesn't use your location.</string>
+  <key>NSLocationWhenInUseUsageDescription</key>
+  <string>Portal reads the name of your Wi-Fi network, to tell trusted networks from others. It doesn't use your location.</string>
+</dict>
+</plist>

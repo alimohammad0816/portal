@@ -1,7 +1,7 @@
 //! Small DNS forwarder for split tunneling. systemd-resolved sends the
 //! tunnel's lookups here; queries for split domains go to the resolver on
 //! the side the traffic will use (so CDNs answer with nearby addresses),
-//! and the answers' addresses are added to the nft sets before the reply
+//! and the answers' addresses are added to the split rules before the reply
 //! goes back, so the first connection is already routed right. It also
 //! answers names on the blocklists (see `crate::blocking`) itself, and runs
 //! whenever split tunneling or blocking is on.
@@ -23,11 +23,12 @@ use tokio::task::JoinHandle;
 use tracing::{debug, warn};
 
 use super::dnsmsg;
-use super::net::{self, MARK_DIRECT, MARK_TUNNEL};
+use super::net::{self, Side};
 use crate::blocking::Filter;
 
-/// Where resolved sends the tunnel's lookups.
-pub const LISTEN: &str = "127.0.0.153:53";
+/// Where the system's resolver sends the tunnel's lookups.
+pub const LISTEN: std::net::SocketAddrV4 =
+    std::net::SocketAddrV4::new(std::net::Ipv4Addr::new(127, 0, 0, 153), 53);
 const TIMEOUT: Duration = Duration::from_secs(3);
 /// Keep split addresses at least this long, however short the TTL: apps
 /// (browsers, connection pools, Java, ...) reuse answers long after they
@@ -60,7 +61,8 @@ pub type SharedConfig = Arc<RwLock<ProxyConfig>>;
 /// Where answers for split domains are recorded.
 #[derive(Clone)]
 pub enum Sink {
-    Nft,
+    /// The kernel's split rules.
+    System,
     #[cfg(test)]
     Test(tokio::sync::mpsc::UnboundedSender<Vec<(IpAddr, u32)>>),
 }
@@ -68,8 +70,8 @@ pub enum Sink {
 impl Sink {
     async fn add(&self, entries: Vec<(IpAddr, u32)>) {
         match self {
-            Sink::Nft => {
-                if let Err(e) = net::run_nft_async(net::dynamic_script(&entries)).await {
+            Sink::System => {
+                if let Err(e) = net::add_dynamic_async(entries).await {
                     warn!("adding split addresses: {e:#}");
                 }
             }
@@ -220,43 +222,42 @@ impl Learned {
 }
 
 struct Route {
-    /// Resolvers to try in order, with the mark that sends the lookup out
-    /// on the right side.
-    upstreams: Vec<(IpAddr, u32)>,
+    /// Resolvers to try in order, with the side to ask each on.
+    upstreams: Vec<(IpAddr, Side)>,
     record: bool,
 }
 
 fn route_for(cfg: &ProxyConfig, name: Option<&str>) -> Route {
-    let with = |ips: &[IpAddr], mark| ips.iter().map(|ip| (*ip, mark)).collect::<Vec<_>>();
+    let with = |ips: &[IpAddr], side| ips.iter().map(|ip| (*ip, side)).collect::<Vec<_>>();
     let listed = name.is_some_and(|n| cfg.domains.matches(n));
     // Resolvers for the name's side first. The others stand in when there
     // are none; for excluded names also when they don't answer, since any
     // address is better than none and the traffic goes around either way.
     let (upstreams, record) = match (cfg.mode, listed) {
-        (None, _) => (with(&cfg.vpn, 0), false),
+        (None, _) => (with(&cfg.vpn, Side::Default), false),
         (Some(SplitMode::Exclude), true) => {
-            let mut u = with(&cfg.direct, MARK_DIRECT);
-            u.extend(with(&cfg.vpn, 0));
+            let mut u = with(&cfg.direct, Side::Direct);
+            u.extend(with(&cfg.vpn, Side::Default));
             (u, true)
         }
-        (Some(SplitMode::Exclude), false) => (with(&cfg.vpn, 0), false),
-        (Some(SplitMode::Include), true) => (with(&cfg.vpn, MARK_TUNNEL), true),
+        (Some(SplitMode::Exclude), false) => (with(&cfg.vpn, Side::Default), false),
+        (Some(SplitMode::Include), true) => (with(&cfg.vpn, Side::Tunnel), true),
         (Some(SplitMode::Include), false) if !cfg.direct.is_empty() => {
-            (with(&cfg.direct, 0), false)
+            (with(&cfg.direct, Side::Default), false)
         }
-        (Some(SplitMode::Include), false) => (with(&cfg.vpn, 0), false),
+        (Some(SplitMode::Include), false) => (with(&cfg.vpn, Side::Default), false),
     };
     if !upstreams.is_empty() {
         return Route { upstreams, record };
     }
     // The server pushed no resolvers: fall back to the physical network's.
-    let mark = if cfg.mode == Some(SplitMode::Exclude) {
-        MARK_DIRECT
+    let side = if cfg.mode == Some(SplitMode::Exclude) {
+        Side::Direct
     } else {
-        0
+        Side::Default
     };
     Route {
-        upstreams: with(&cfg.direct, mark),
+        upstreams: with(&cfg.direct, side),
         record,
     }
 }
@@ -271,17 +272,28 @@ fn hidden(cfg: &ProxyConfig, name: Option<&str>, qtype: Option<u16>) -> bool {
             && cfg.domains.matches(name))
 }
 
-fn socket(kind: Type, proto: Protocol, target: &SocketAddr, mark: u32) -> Result<Socket> {
-    let s = Socket::new(Domain::for_address(*target), kind, Some(proto))?;
-    if mark != 0 {
-        s.set_mark(mark).context("setting SO_MARK")?;
+/// The proxy of the last connection may take a moment to let go of the port.
+fn bind_udp(addr: SocketAddr) -> std::io::Result<std::net::UdpSocket> {
+    for _ in 0..20 {
+        match std::net::UdpSocket::bind(addr) {
+            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            r => return r,
+        }
     }
+    std::net::UdpSocket::bind(addr)
+}
+
+fn socket(kind: Type, proto: Protocol, target: &SocketAddr, side: Side) -> Result<Socket> {
+    let s = Socket::new(Domain::for_address(*target), kind, Some(proto))?;
+    net::prepare_socket(&s, target.ip(), side)?;
     s.set_nonblocking(true)?;
     Ok(s)
 }
 
-async fn ask_udp(query: &[u8], target: SocketAddr, mark: u32) -> Result<Vec<u8>> {
-    let s = socket(Type::DGRAM, Protocol::UDP, &target, mark)?;
+async fn ask_udp(query: &[u8], target: SocketAddr, side: Side) -> Result<Vec<u8>> {
+    let s = socket(Type::DGRAM, Protocol::UDP, &target, side)?;
     let sock = UdpSocket::from_std(s.into())?;
     sock.connect(target).await?;
     sock.send(query).await?;
@@ -295,11 +307,11 @@ async fn ask_udp(query: &[u8], target: SocketAddr, mark: u32) -> Result<Vec<u8>>
     }
 }
 
-async fn ask_tcp(query: &[u8], target: SocketAddr, mark: u32) -> Result<Vec<u8>> {
-    let s = socket(Type::STREAM, Protocol::TCP, &target, mark)?;
+async fn ask_tcp(query: &[u8], target: SocketAddr, side: Side) -> Result<Vec<u8>> {
+    let s = socket(Type::STREAM, Protocol::TCP, &target, side)?;
     match s.connect(&target.into()) {
         Ok(()) => {}
-        Err(e) if e.raw_os_error() == Some(libc_einprogress()) => {}
+        Err(e) if e.raw_os_error() == Some(libc::EINPROGRESS) => {}
         Err(e) => return Err(e.into()),
     }
     let mut stream = TcpStream::from_std(std::net::TcpStream::from(s))?;
@@ -315,10 +327,6 @@ async fn ask_tcp(query: &[u8], target: SocketAddr, mark: u32) -> Result<Vec<u8>>
     let mut buf = vec![0u8; len];
     tokio::time::timeout(TIMEOUT, stream.read_exact(&mut buf)).await??;
     Ok(buf)
-}
-
-const fn libc_einprogress() -> i32 {
-    115
 }
 
 /// Shared by the proxy's tasks.
@@ -352,12 +360,12 @@ async fn resolve(query: &[u8], tcp: bool, ctx: &Ctx) -> Option<Vec<u8>> {
     if hide {
         return dnsmsg::no_records(query);
     }
-    for (up, mark) in &route.upstreams {
+    for (up, side) in &route.upstreams {
         let target = SocketAddr::new(*up, port);
         let reply = if tcp {
-            ask_tcp(query, target, *mark).await
+            ask_tcp(query, target, *side).await
         } else {
-            ask_udp(query, target, *mark).await
+            ask_udp(query, target, *side).await
         };
         match reply {
             Ok(r) => {
@@ -405,14 +413,12 @@ pub struct Proxy {
 impl Proxy {
     /// Bind and start serving. Must run inside the tokio runtime.
     pub fn start(
-        listen: &str,
+        addr: SocketAddr,
         config: ProxyConfig,
         sink: Sink,
         learned: SharedLearned,
     ) -> Result<Proxy> {
-        let addr: SocketAddr = listen.parse()?;
-        let std_udp =
-            std::net::UdpSocket::bind(addr).with_context(|| format!("binding {addr}/udp"))?;
+        let std_udp = bind_udp(addr).with_context(|| format!("binding {addr}/udp"))?;
         std_udp.set_nonblocking(true)?;
         let addr = std_udp.local_addr()?;
         let std_tcp =
@@ -440,9 +446,13 @@ impl Proxy {
                     continue;
                 }
                 let query = buf[..n].to_vec();
-                let (udp, c) = (udp.clone(), c.clone());
+                // A lookup still waiting for its answer mustn't keep the port
+                // from the next connection's proxy.
+                let (udp, c) = (Arc::downgrade(&udp), c.clone());
                 tokio::spawn(async move {
-                    if let Some(r) = resolve(&query, false, &c).await {
+                    if let Some(r) = resolve(&query, false, &c).await
+                        && let Some(udp) = udp.upgrade()
+                    {
                         let _ = udp.send_to(&r, from).await;
                     }
                 });
@@ -619,15 +629,20 @@ mod tests {
             mode: Some(SplitMode::Exclude),
             domains: DomainList::new(&rules),
             filter: Arc::default(),
-            // Both sides point at the fake upstream; marks need root, so
+            // Both sides point at the fake upstream; choosing a side needs root, so
             // the direct side is left empty here.
             vpn: vec!["127.0.0.1".parse().unwrap()],
             direct: vec![],
             direct_v6: true,
             upstream_port: port,
         };
-        let proxy =
-            Proxy::start("127.0.0.1:0", cfg, Sink::Test(tx), SharedLearned::default()).unwrap();
+        let proxy = Proxy::start(
+            "127.0.0.1:0".parse().unwrap(),
+            cfg,
+            Sink::Test(tx),
+            SharedLearned::default(),
+        )
+        .unwrap();
         let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         client.connect(proxy.addr).await.unwrap();
 
@@ -674,6 +689,35 @@ mod tests {
         proxy.stop();
     }
 
+    /// Reconnecting starts a new proxy while old lookups still wait.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn frees_the_port_with_lookups_in_flight() {
+        let silent = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let start = |addr: SocketAddr| {
+            let cfg = ProxyConfig {
+                mode: None,
+                domains: DomainList::default(),
+                vpn: vec!["127.0.0.1".parse().unwrap()],
+                direct: vec![],
+                direct_v6: false,
+                upstream_port: silent.local_addr().unwrap().port(),
+                filter: Default::default(),
+            };
+            let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+            Proxy::start(addr, cfg, Sink::Test(tx), SharedLearned::default())
+        };
+        let first = start("127.0.0.1:0".parse().unwrap()).unwrap();
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        client
+            .send_to(&query(1, "example.org"), first.addr)
+            .await
+            .unwrap();
+        let mut buf = [0u8; 512];
+        silent.recv_from(&mut buf).await.unwrap();
+        first.stop();
+        start(first.addr).unwrap();
+    }
+
     #[tokio::test]
     async fn answers_servfail_when_upstreams_fail() {
         let cfg = ProxyConfig {
@@ -686,8 +730,13 @@ mod tests {
             upstream_port: 9, // discard: nothing answers
         };
         let (tx, _rx) = mpsc::unbounded_channel();
-        let proxy =
-            Proxy::start("127.0.0.1:0", cfg, Sink::Test(tx), SharedLearned::default()).unwrap();
+        let proxy = Proxy::start(
+            "127.0.0.1:0".parse().unwrap(),
+            cfg,
+            Sink::Test(tx),
+            SharedLearned::default(),
+        )
+        .unwrap();
         let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         client.connect(proxy.addr).await.unwrap();
         client.send(&query(5, "x.example")).await.unwrap();
@@ -720,8 +769,13 @@ mod tests {
             filter: Arc::new(Filter::new([list.as_slice()], &settings, vec![])),
         };
         let (tx, mut rx) = mpsc::unbounded_channel();
-        let proxy =
-            Proxy::start("127.0.0.1:0", cfg, Sink::Test(tx), SharedLearned::default()).unwrap();
+        let proxy = Proxy::start(
+            "127.0.0.1:0".parse().unwrap(),
+            cfg,
+            Sink::Test(tx),
+            SharedLearned::default(),
+        )
+        .unwrap();
         let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         client.connect(proxy.addr).await.unwrap();
         let mut buf = vec![0u8; 512];
@@ -794,31 +848,31 @@ mod tests {
         let r = route_for(&cfg, Some("snapp.ir"));
         assert_eq!(
             (r.upstreams[0].0.to_string(), r.upstreams[0].1, r.record),
-            ("192.168.1.1".into(), MARK_DIRECT, true)
+            ("192.168.1.1".into(), Side::Direct, true)
         );
         let r = route_for(&cfg, Some("google.com"));
         assert_eq!(
             (r.upstreams[0].0.to_string(), r.upstreams[0].1, r.record),
-            ("10.8.0.1".into(), 0, false)
+            ("10.8.0.1".into(), Side::Default, false)
         );
         cfg.mode = Some(SplitMode::Exclude);
         assert_eq!(
             route_for(&cfg, Some("snapp.ir")).upstreams[1],
-            ("10.8.0.1".parse().unwrap(), 0),
+            ("10.8.0.1".parse().unwrap(), Side::Default),
             "the VPN's resolvers stand in when the network's don't answer"
         );
         cfg.mode = Some(SplitMode::Include);
         let r = route_for(&cfg, Some("snapp.ir"));
         assert_eq!(
             (r.upstreams[0].0.to_string(), r.upstreams[0].1, r.record),
-            ("10.8.0.1".into(), MARK_TUNNEL, true)
+            ("10.8.0.1".into(), Side::Tunnel, true)
         );
-        // Blocking only: everything goes to the VPN's resolvers, unmarked.
+        // Blocking only: everything goes to the VPN's resolvers, as usual.
         cfg.mode = None;
         let r = route_for(&cfg, Some("snapp.ir"));
         assert_eq!(
             (r.upstreams[0].0.to_string(), r.upstreams[0].1, r.record),
-            ("10.8.0.1".into(), 0, false)
+            ("10.8.0.1".into(), Side::Default, false)
         );
     }
 
@@ -861,7 +915,7 @@ mod tests {
         let (tx, mut rx) = mpsc::unbounded_channel();
         let start = || {
             Proxy::start(
-                "127.0.0.1:0",
+                "127.0.0.1:0".parse().unwrap(),
                 cfg(port, &["*.snapp.ir"]),
                 Sink::Test(tx.clone()),
                 learned.clone(),

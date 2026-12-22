@@ -1,17 +1,21 @@
-//! The `io.github.alimohammad0816.Portal.Daemon1` D-Bus object and polkit authorization.
+//! The `io.github.alimohammad0816.Portal.Daemon1` D-Bus object and who
+//! may use it.
 
+#[cfg(target_os = "linux")]
 use std::collections::HashMap;
 
 use portal_core::names::{ACTION_CONNECT, ACTION_MANAGE_PROFILES, ACTION_SETTINGS, ACTION_UPDATE};
 use portal_core::{ProfileEdit, Settings};
 use zbus::message::Header;
 use zbus::object_server::SignalEmitter;
-use zbus::zvariant::Value;
-use zbus::{Connection, fdo, interface, proxy};
+use zbus::{Connection, fdo, interface};
+#[cfg(target_os = "linux")]
+use zbus::{proxy, zvariant::Value};
 
 use crate::backend::Credentials;
-use crate::manager::Shared;
+use crate::manager::{Notice, Shared};
 
+#[cfg(target_os = "linux")]
 #[proxy(
     interface = "org.freedesktop.PolicyKit1.Authority",
     default_service = "org.freedesktop.PolicyKit1",
@@ -30,11 +34,22 @@ trait Authority {
 
 pub struct DaemonIface {
     pub mgr: Shared,
-    /// Check polkit before privileged calls. Off on the session bus, where
-    /// only the user's own processes can reach us anyway.
-    pub use_polkit: bool,
+    pub auth: Auth,
     /// Where verified update packages are staged.
     pub cache_dir: std::path::PathBuf,
+}
+
+/// Who may change things.
+#[derive(Debug, Clone, Copy)]
+pub enum Auth {
+    /// Development: only the user's own processes can reach us anyway.
+    Anyone,
+    /// Ask polkit about each call.
+    #[cfg(target_os = "linux")]
+    Polkit,
+    /// The user on the other end of the socket decides.
+    #[cfg(target_os = "macos")]
+    Peer(u32),
 }
 
 fn failed(e: anyhow::Error) -> fdo::Error {
@@ -70,26 +85,81 @@ impl DaemonIface {
         hdr: &Header<'_>,
         action: &str,
     ) -> fdo::Result<()> {
-        if !self.use_polkit {
-            return Ok(());
+        #[cfg(target_os = "macos")]
+        let _ = (conn, hdr);
+        match self.auth {
+            Auth::Anyone => Ok(()),
+            #[cfg(target_os = "linux")]
+            Auth::Polkit => polkit(conn, hdr, action).await,
+            #[cfg(target_os = "macos")]
+            Auth::Peer(uid) if crate::macos::may_control(uid) => Ok(()),
+            #[cfg(target_os = "macos")]
+            Auth::Peer(uid) => {
+                tracing::debug!("refusing {action} for user {uid}");
+                Err(fdo::Error::AccessDenied(
+                    "Only the user at this Mac or an administrator can do that.".into(),
+                ))
+            }
         }
-        let sender = hdr
-            .sender()
-            .ok_or_else(|| fdo::Error::AccessDenied("no sender".into()))?;
-        let authority = AuthorityProxy::new(conn).await?;
-        let subject = (
-            "system-bus-name",
-            HashMap::from([("name", Value::from(sender.as_str()))]),
-        );
-        // 1 = AllowUserInteraction: polkit may show a password prompt.
-        let (ok, _, _) = authority
-            .check_authorization(&subject, action, &HashMap::new(), 1, "")
-            .await
-            .map_err(|e| fdo::Error::AccessDenied(format!("polkit: {e}")))?;
-        if ok {
-            Ok(())
-        } else {
-            Err(fdo::Error::AccessDenied("Not authorized.".into()))
+    }
+}
+
+#[cfg(target_os = "linux")]
+async fn polkit(conn: &Connection, hdr: &Header<'_>, action: &str) -> fdo::Result<()> {
+    let sender = hdr
+        .sender()
+        .ok_or_else(|| fdo::Error::AccessDenied("no sender".into()))?;
+    let authority = AuthorityProxy::new(conn).await?;
+    let subject = (
+        "system-bus-name",
+        HashMap::from([("name", Value::from(sender.as_str()))]),
+    );
+    // 1 = AllowUserInteraction: polkit may show a password prompt.
+    let (ok, _, _) = authority
+        .check_authorization(&subject, action, &HashMap::new(), 1, "")
+        .await
+        .map_err(|e| fdo::Error::AccessDenied(format!("polkit: {e}")))?;
+    if ok {
+        Ok(())
+    } else {
+        Err(fdo::Error::AccessDenied("Not authorized.".into()))
+    }
+}
+
+/// The process that sent a call.
+#[cfg(target_os = "linux")]
+async fn caller_pid(conn: &Connection, hdr: &Header<'_>) -> fdo::Result<u32> {
+    let sender = hdr
+        .sender()
+        .ok_or_else(|| fdo::Error::AccessDenied("no sender".into()))?
+        .to_owned();
+    let bus = fdo::DBusProxy::new(conn).await?;
+    bus.get_connection_unix_process_id(sender.into()).await
+}
+
+/// The process that sent a call.
+#[cfg(target_os = "macos")]
+async fn caller_pid(conn: &Connection, _hdr: &Header<'_>) -> fdo::Result<u32> {
+    conn.peer_creds()
+        .await
+        .ok()
+        .and_then(|c| c.process_id())
+        .ok_or_else(|| fdo::Error::AccessDenied("no process id".into()))
+}
+
+impl Notice {
+    /// Send this to the clients of `emitter`'s connection.
+    pub async fn emit(&self, emitter: &SignalEmitter<'_>) -> zbus::Result<()> {
+        match self {
+            Notice::Status(s) => {
+                let json = serde_json::to_string(s).unwrap_or_default();
+                DaemonIface::status_changed(emitter, &json).await
+            }
+            Notice::Log(line) => DaemonIface::log_line(emitter, line).await,
+            Notice::Settings(s) => {
+                let json = serde_json::to_string(s).unwrap_or_default();
+                DaemonIface::settings_changed(emitter, &json).await
+            }
         }
     }
 }
@@ -219,12 +289,7 @@ impl DaemonIface {
         #[zbus(connection)] conn: &Connection,
     ) -> fdo::Result<()> {
         self.authorize(conn, &hdr, ACTION_CONNECT).await?;
-        let sender = hdr
-            .sender()
-            .ok_or_else(|| fdo::Error::AccessDenied("no sender".into()))?
-            .to_owned();
-        let bus = fdo::DBusProxy::new(conn).await?;
-        let pid = bus.get_connection_unix_process_id(sender.into()).await?;
+        let pid = caller_pid(conn, &hdr).await?;
         self.mgr.lock().await.bypass(pid).map_err(failed)
     }
 

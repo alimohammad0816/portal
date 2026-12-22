@@ -128,8 +128,11 @@ impl Split {
     }
 
     /// Open connections still follow rules that have since changed.
+    ///
+    /// Never the case on macOS: a connection's packets follow the routes as
+    /// they are now, so one that changed sides is reset right away.
     pub fn pending(&self) -> bool {
-        self.mode.is_some() && !self.pending.is_empty()
+        cfg!(target_os = "linux") && self.mode.is_some() && !self.pending.is_empty()
     }
 
     pub fn mode(&self) -> Option<SplitMode> {
@@ -170,25 +173,16 @@ impl Split {
                 Some(SocketAddr::V4(a)) if mode == SplitMode::Exclude => Some(a),
                 _ => None,
             };
-            let spec = net::TableSpec {
+            let spec = net::Spec {
                 mode,
                 iface: TUNNEL_IFACE.into(),
-                app_cgroup: Some(apps::CGROUP.into()),
                 daemon_cgroup: self.daemon_cgroup.clone(),
-                // Asked for now: nft refuses a cgroup that doesn't exist.
-                resolver_cgroup: crate::firewall::resolver_cgroup(),
                 capture_dns,
                 static_v4: v4.clone(),
                 static_v6: v6.clone(),
+                server: server_ip,
             };
-            net::run_nft(&net::table_script(&spec))?;
-            let routed = net::setup_routing(mode, TUNNEL_IFACE, server_ip).and_then(|direct| {
-                if mode == SplitMode::Exclude {
-                    net::run_nft(&net::direct_v6_script(direct.v6))?;
-                }
-                Ok(direct)
-            });
-            let direct = match routed {
+            let direct = match net::start(&spec) {
                 Ok(d) => d,
                 Err(e) => {
                     // `stop` only cleans up once a mode is set.
@@ -228,7 +222,7 @@ impl Split {
             };
             self.close_broken(&targets);
             if !self.domains.is_empty() {
-                flows::flush_resolved();
+                flows::flush_dns_cache();
             }
         }
         info!(
@@ -247,7 +241,7 @@ impl Split {
         }
         if self.system {
             let (v4, v6) = static_sets(s, countries);
-            net::run_nft(&net::static_sets_script(&v4, &v6))?;
+            net::set_static(&v4, &v6)?;
             let nets: HashSet<String> = v4.into_iter().chain(v6).collect();
             let added_nets = nets_of(nets.difference(&self.nets));
             self.pending
@@ -289,7 +283,7 @@ impl Split {
                 p.prepare(&DomainList::new(&added));
             }
             if !added.is_empty() || removed {
-                flows::flush_resolved();
+                flows::flush_dns_cache();
             }
 
             let apps: Vec<String> = s.apps.iter().map(|a| a.path.clone()).collect();
@@ -318,7 +312,7 @@ impl Split {
         }
         info!("split: the physical network changed: {now:?}");
         if now.v6 != before.v6 {
-            if let Err(e) = net::run_nft(&net::direct_v6_script(now.v6)) {
+            if let Err(e) = net::set_direct_v6(now.v6) {
                 warn!("split IPv6 rules: {e:#}");
                 return;
             }
@@ -356,7 +350,7 @@ impl Split {
                 "split: {} address(es) apps already looked up",
                 entries.len()
             );
-            if let Err(e) = net::run_nft(&net::dynamic_script(&entries)) {
+            if let Err(e) = net::add_dynamic(&entries) {
                 warn!("adding looked-up split addresses: {e:#}");
             }
         }
@@ -452,7 +446,7 @@ impl Split {
             out.dedup_by_key(|s| s.inode);
             out
         });
-        flows::flush_resolved();
+        flows::flush_dns_cache();
         Ok(n)
     }
 
@@ -515,10 +509,9 @@ impl Split {
             t.stop();
         }
         if self.mode.take().is_some() && self.system {
-            if let Err(e) = net::run_nft(&net::delete_table_script()) {
+            if let Err(e) = net::stop() {
                 warn!("removing split rules: {e:#}");
             }
-            net::clear_routing();
             info!("split tunneling off");
         }
         self.pending = Pending::default();
@@ -561,12 +554,13 @@ mod tests {
     /// DNS server directly, a network that goes away and comes back, and a
     /// change of location while the app keeps using a cached address.
     /// Needs to create a cgroup on top of what the `net` tests need.
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     #[ignore]
     async fn netns_excluded_domain_stays_outside() {
         use super::dnsmsg::tests::{answer, query};
         use super::dnsproxy::{ProxyConfig, SharedLearned, Sink};
-        use super::net::tests::{fake_network, leaves_via, sh};
+        use super::net::linux::tests::{fake_network, leaves_via, sh};
         use std::time::Duration;
         use tokio::net::UdpSocket;
 
@@ -592,7 +586,15 @@ mod tests {
                 direct_v6: false,
                 upstream_port: port,
             };
-            Arc::new(Proxy::start("127.0.0.153:0", cfg, Sink::Nft, learned.clone()).unwrap())
+            Arc::new(
+                Proxy::start(
+                    "127.0.0.153:0".parse().unwrap(),
+                    cfg,
+                    Sink::System,
+                    learned.clone(),
+                )
+                .unwrap(),
+            )
         };
         let settings = SplitSettings {
             enabled: true,

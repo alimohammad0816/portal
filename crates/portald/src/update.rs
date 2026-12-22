@@ -1,5 +1,5 @@
 //! Installing app updates. The desktop app downloads the release package
-//! for this system (`.deb`, `.rpm` or Arch `.pkg.tar.zst`) and its minisign
+//! for this system (`.deb`, `.rpm`, Arch `.pkg.tar.zst` or macOS `.pkg`) and its minisign
 //! signature as the user and hands the daemon an open file descriptor. The
 //! daemon (root) only installs packages that are signed by the release key
 //! compiled into it, are named `portal`, and are newer than the running
@@ -20,6 +20,7 @@ use portal_core::package::{PackageFormat, is_newer};
 const RELEASE_PUBLIC_KEY: &str = include_str!("../../../packaging/update-key.pub");
 
 const PACKAGE_NAME: &str = "portal";
+const PKG_ID: &str = "io.github.alimohammad0816.Portal";
 const MAX_PACKAGE_BYTES: u64 = 200 * 1024 * 1024;
 
 pub fn current_version() -> &'static str {
@@ -90,6 +91,19 @@ fn package_info(format: PackageFormat, path: &Path) -> Result<(String, String)> 
             let out = run(Command::new("pacman").arg("-Qip").arg(path), "pacman")?;
             Ok(parse_pacman_info(&out))
         }
+        PackageFormat::Pkg => {
+            let dir = path.with_extension("expanded");
+            let _ = std::fs::remove_dir_all(&dir);
+            let info = run(
+                Command::new("/usr/sbin/pkgutil")
+                    .arg("--expand")
+                    .args([path, &dir]),
+                "pkgutil",
+            )
+            .and_then(|_| Ok(std::fs::read_to_string(dir.join("portal.pkg/PackageInfo"))?));
+            let _ = std::fs::remove_dir_all(&dir);
+            Ok(parse_pkg_info(&info?))
+        }
     }
 }
 
@@ -103,6 +117,26 @@ fn parse_pacman_info(text: &str) -> (String, String) {
             .unwrap_or_default()
     };
     (field("Name"), field("Version"))
+}
+
+/// `<pkg-info identifier="…" version="0.2.0" …>` from a macOS package. Ours
+/// carries the app's identifier.
+fn parse_pkg_info(xml: &str) -> (String, String) {
+    let tag = xml
+        .split_once("<pkg-info")
+        .and_then(|(_, rest)| rest.split_once('>'))
+        .map_or("", |(tag, _)| tag);
+    let attr = |name: &str| {
+        tag.split_once(&format!(" {name}=\""))
+            .and_then(|(_, rest)| rest.split_once('"'))
+            .map_or("", |(v, _)| v)
+            .to_string()
+    };
+    let name = match attr("identifier") {
+        id if id == PKG_ID => PACKAGE_NAME.to_string(),
+        id => id,
+    };
+    (name, attr("version"))
 }
 
 /// The package manager command that installs `path`.
@@ -126,11 +160,12 @@ fn installer(format: PackageFormat) -> Vec<&'static str> {
         ],
         PackageFormat::Rpm => vec!["/usr/bin/rpm", "-U"],
         PackageFormat::Arch => vec!["/usr/bin/pacman", "-U", "--noconfirm"],
+        PackageFormat::Pkg => vec!["/usr/sbin/installer", "-target", "/", "-pkg"],
     }
 }
 
 /// Verify the package read from `source` and start installing it in a
-/// separate systemd unit, so the install survives the daemon being
+/// separate systemd unit (a session of its own on macOS), so the install survives the daemon being
 /// restarted by the package's own postinst script.
 pub fn install(mut source: std::fs::File, signature: &str, cache_dir: &Path) -> Result<String> {
     let meta = source.metadata()?;
@@ -184,6 +219,40 @@ pub fn install(mut source: std::fs::File, signature: &str, cache_dir: &Path) -> 
         );
     }
 
+    start(&installer(format), &path)?;
+    Ok(version)
+}
+
+/// launchd ends the daemon together with its process group, so the
+/// installer gets its own.
+#[cfg(target_os = "macos")]
+fn start(installer: &[&str], package: &Path) -> Result<()> {
+    use std::os::unix::process::CommandExt;
+    let log = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open("/var/log/portald.log")?;
+    let mut cmd = Command::new(installer[0]);
+    cmd.args(&installer[1..])
+        .arg(package)
+        .stdin(std::process::Stdio::null())
+        .stdout(log.try_clone()?)
+        .stderr(log)
+        .gid(0);
+    // SAFETY: setsid is safe to call between fork and exec.
+    unsafe {
+        cmd.pre_exec(|| match libc::setsid() {
+            -1 => Err(std::io::Error::last_os_error()),
+            _ => Ok(()),
+        });
+    }
+    let mut child = cmd.spawn().context("starting the installer")?;
+    std::thread::spawn(move || child.wait());
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn start(installer: &[&str], package: &Path) -> Result<()> {
     let unit = format!(
         "portal-update-{}",
         std::time::SystemTime::now()
@@ -199,12 +268,12 @@ pub fn install(mut source: std::fs::File, signature: &str, cache_dir: &Path) -> 
             "--description",
             "Install Portal update",
         ])
-        .args(installer(format))
-        .arg(&path)
+        .args(installer)
+        .arg(package)
         .status()
         .context("starting the installer")?;
     ensure!(status.success(), "couldn't start the installer");
-    Ok(version)
+    Ok(())
 }
 
 #[cfg(test)]
@@ -223,6 +292,19 @@ mod tests {
             parse_pacman_info(text),
             ("portal".to_string(), "0.2.0-1".to_string())
         );
+    }
+
+    #[test]
+    fn reads_macos_package_info() {
+        let xml = r#"<?xml version="1.0" encoding="utf-8"?>
+<pkg-info overwrite-permissions="true" relocatable="false" identifier="io.github.alimohammad0816.Portal" postinstall-action="none" version="0.2.0" format-version="2">
+    <bundle-version/>
+</pkg-info>"#;
+        assert_eq!(
+            parse_pkg_info(xml),
+            ("portal".to_string(), "0.2.0".to_string())
+        );
+        assert_eq!(parse_pkg_info("junk"), (String::new(), String::new()));
     }
 
     #[test]

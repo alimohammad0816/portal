@@ -60,6 +60,7 @@ export const api = {
   getPrefs: () => invoke<Prefs>("get_prefs"),
   setPrefs: (prefs: Prefs) => invoke<Prefs>("set_prefs", { prefs }),
   currentNetwork: () => invoke<Network | null>("current_network"),
+  allowNetworkNames: () => invoke<Network | null>("allow_network_names"),
   exitInfo: () => invoke<ExitInfo>("exit_info"),
   setSettings: (settings: Settings) => invoke<Settings>("set_settings", { settings }),
   applySplit: () => invoke<number>("apply_split"),

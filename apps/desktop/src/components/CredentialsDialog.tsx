@@ -6,6 +6,7 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Switch } from "@/components/ui/switch";
 import type { ConnectInput, Profile } from "@/lib/api";
+import { KEYRING } from "@/lib/platform";
 
 /** Which fields to show. */
 export interface Ask {
@@ -100,7 +101,7 @@ function description(r: CredentialsRequest): string {
   if (ask.key && !ask.login && !ask.proxy) return `The private key of ${profile.name} is protected by a passphrase.`;
   if (ask.proxy && !ask.login && !ask.key) return "The proxy you connect through asks for a username and password.";
   if (ask.otp && !ask.login && !ask.key && !ask.proxy) return `Your saved password for ${profile.name} is used with this code.`;
-  return "Saved passwords are kept in your keyring, encrypted with your login.";
+  return `Saved passwords are kept in your ${KEYRING}, encrypted with your login.`;
 }
 
 export function CredentialsDialog({
@@ -233,7 +234,7 @@ export function CredentialsDialog({
           {canRemember && (
             <div className="flex items-center justify-between gap-3">
               <Label htmlFor="cred-remember" className="text-[13.5px] font-normal">
-                {ask.key && !ask.login && !ask.proxy ? "Remember passphrase" : "Remember in keyring"}
+                {ask.key && !ask.login && !ask.proxy ? "Remember passphrase" : `Remember in ${KEYRING}`}
               </Label>
               <Switch id="cred-remember" checked={remember} onCheckedChange={setRemember} />
             </div>

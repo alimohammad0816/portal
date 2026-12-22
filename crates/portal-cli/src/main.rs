@@ -113,6 +113,17 @@ enum SplitCmd {
     Apply,
 }
 
+/// Opens a page in the browser.
+const OPEN: &str = if cfg!(target_os = "macos") {
+    "open"
+} else {
+    "xdg-open"
+};
+
+/// Said instead of accepting a rule that would do nothing.
+const NO_APPS: &str =
+    "split tunneling by app isn't available on macOS; use domains, IPs or countries";
+
 #[tokio::main]
 async fn main() -> std::process::ExitCode {
     match run(Cli::parse()).await {
@@ -130,11 +141,14 @@ async fn main() -> std::process::ExitCode {
 }
 
 async fn run(cli: Cli) -> Result<()> {
-    let conn = if cli.session {
-        zbus::Connection::session().await?
-    } else {
-        zbus::Connection::system().await?
-    };
+    let conn =
+        portal_core::client::connect(cli.session)
+            .await
+            .context(if cfg!(target_os = "macos") {
+                "the Portal service isn't running"
+            } else {
+                "connecting to D-Bus"
+            })?;
     let d = DaemonProxy::new(&conn)
         .await
         .context("connecting to portald")?;
@@ -192,7 +206,7 @@ async fn run(cli: Cli) -> Result<()> {
                     && shown_url.as_ref() != Some(url)
                 {
                     println!("Sign in to continue: {url}");
-                    let _ = std::process::Command::new("xdg-open")
+                    let _ = std::process::Command::new(OPEN)
                         .arg(url)
                         .stdout(std::process::Stdio::null())
                         .stderr(std::process::Stdio::null())
@@ -321,6 +335,7 @@ async fn run(cli: Cli) -> Result<()> {
             }
             print_split(&st.split);
         }
+        Cmd::Bypass { .. } if cfg!(target_os = "macos") => bail!(NO_APPS),
         Cmd::Bypass { command } => {
             use std::os::unix::process::CommandExt;
             d.split_self().await?;
@@ -625,6 +640,8 @@ fn apply_split(sp: &mut SplitSettings, action: SplitCmd) -> Result<()> {
                     if !sp.countries.contains(&c) {
                         sp.countries.push(c);
                     }
+                } else if it.starts_with('/') && cfg!(target_os = "macos") {
+                    bail!(NO_APPS);
                 } else if it.starts_with('/') {
                     let name = std::path::Path::new(&it)
                         .file_name()

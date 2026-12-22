@@ -1,0 +1,5 @@
+#!/bin/sh
+# Stop the running service before its files are replaced. It disconnects and
+# restores DNS; an always-on firewall stays in place.
+/bin/launchctl bootout system/io.github.alimohammad0816.Portal.Daemon 2>/dev/null
+exit 0

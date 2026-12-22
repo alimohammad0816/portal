@@ -16,6 +16,8 @@ use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio::task::JoinHandle;
 use tracing::{debug, info};
 
+use crate::split::net::{Side, prepare_socket};
+
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_HEAD: usize = 16 * 1024;
 
@@ -25,9 +27,9 @@ pub struct Gateway {
 }
 
 impl Gateway {
-    /// Listen on `ip:port`. `mark` is set on outgoing sockets (include
-    /// mode, where only marked traffic uses the tunnel).
-    pub fn start(ip: IpAddr, port: u16, mark: u32) -> Result<Gateway> {
+    /// Listen on `ip:port`. `side` is where outgoing connections go
+    /// (the tunnel in include mode, where nothing else enters it).
+    pub fn start(ip: IpAddr, port: u16, side: Side) -> Result<Gateway> {
         let std = std::net::TcpListener::bind((ip, port))
             .with_context(|| format!("binding {ip}:{port}"))?;
         std.set_nonblocking(true)?;
@@ -44,7 +46,7 @@ impl Gateway {
                     continue;
                 }
                 tokio::spawn(async move {
-                    if let Err(e) = serve(conn, mark).await {
+                    if let Err(e) = serve(conn, side).await {
                         debug!("gateway {peer}: {e:#}");
                     }
                 });
@@ -72,6 +74,7 @@ pub fn is_local(ip: IpAddr) -> bool {
 
 /// This computer's address on the LAN: a private IPv4 on an interface
 /// other than the tunnel.
+#[cfg(target_os = "linux")]
 pub fn lan_address(tunnel: &str) -> Option<IpAddr> {
     let out = std::process::Command::new("ip")
         .args(["-j", "-4", "addr", "show", "scope", "global"])
@@ -86,24 +89,41 @@ pub fn lan_address(tunnel: &str) -> Option<IpAddr> {
         .find(|ip| is_local(*ip) && !ip.is_loopback())
 }
 
+/// This computer's address on the LAN: the private IPv4 of the interface
+/// that leads to the internet, or else of any that isn't a tunnel.
+#[cfg(target_os = "macos")]
+pub fn lan_address(tunnel: &str) -> Option<IpAddr> {
+    let main = crate::split::net::macos::physical_iface(tunnel);
+    let addrs = crate::split::net::macos::addresses().ok()?;
+    let usable = |a: &&crate::split::net::macos::Address| {
+        a.ip.is_ipv4() && !a.point_to_point && is_local(a.ip) && !a.ip.is_loopback()
+    };
+    addrs
+        .iter()
+        .filter(usable)
+        .find(|a| Some(&a.iface) == main.as_ref())
+        .or_else(|| addrs.iter().find(usable))
+        .map(|a| a.ip)
+}
+
 /// Connect to `host`, trying each of its addresses in turn: the first one
 /// may be unreachable (IPv6 blocked outside an IPv4-only tunnel, `localhost`
 /// resolving to `::1` first).
-async fn dial(host: &str, port: u16, mark: u32) -> Result<TcpStream> {
+async fn dial(host: &str, port: u16, side: Side) -> Result<TcpStream> {
     let targets: Vec<SocketAddr> = tokio::net::lookup_host((host, port)).await?.collect();
     if targets.is_empty() {
         bail!("no address for {host}");
     }
-    tokio::time::timeout(CONNECT_TIMEOUT, dial_any(&targets, mark))
+    tokio::time::timeout(CONNECT_TIMEOUT, dial_any(&targets, side))
         .await
         .context("timed out connecting")?
 }
 
 /// The first of `targets` that accepts a connection.
-async fn dial_any(targets: &[SocketAddr], mark: u32) -> Result<TcpStream> {
+async fn dial_any(targets: &[SocketAddr], side: Side) -> Result<TcpStream> {
     let mut last = anyhow::anyhow!("no address to connect to");
     for target in targets {
-        match dial_one(*target, mark).await {
+        match dial_one(*target, side).await {
             Ok(s) => return Ok(s),
             Err(e) => last = e,
         }
@@ -111,29 +131,27 @@ async fn dial_any(targets: &[SocketAddr], mark: u32) -> Result<TcpStream> {
     Err(last)
 }
 
-async fn dial_one(target: SocketAddr, mark: u32) -> Result<TcpStream> {
+async fn dial_one(target: SocketAddr, side: Side) -> Result<TcpStream> {
     let sock = if target.is_ipv4() {
         TcpSocket::new_v4()?
     } else {
         TcpSocket::new_v6()?
     };
-    if mark != 0 {
-        socket2::SockRef::from(&sock).set_mark(mark)?;
-    }
+    prepare_socket(&socket2::SockRef::from(&sock), target.ip(), side)?;
     Ok(sock.connect(target).await?)
 }
 
-async fn serve(conn: TcpStream, mark: u32) -> Result<()> {
+async fn serve(conn: TcpStream, side: Side) -> Result<()> {
     let mut first = [0u8; 1];
     conn.peek(&mut first).await?;
     if first[0] == 5 {
-        socks5(conn, mark).await
+        socks5(conn, side).await
     } else {
-        http(conn, mark).await
+        http(conn, side).await
     }
 }
 
-async fn socks5(mut c: TcpStream, mark: u32) -> Result<()> {
+async fn socks5(mut c: TcpStream, side: Side) -> Result<()> {
     let mut head = [0u8; 2];
     c.read_exact(&mut head).await?;
     let mut methods = vec![0u8; head[1] as usize];
@@ -170,7 +188,7 @@ async fn socks5(mut c: TcpStream, mark: u32) -> Result<()> {
         _ => bail!("bad address type"),
     };
     let port = c.read_u16().await?;
-    match dial(&host, port, mark).await {
+    match dial(&host, port, side).await {
         Ok(mut up) => {
             c.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).await?;
             copy_bidirectional(&mut c, &mut up).await?;
@@ -237,7 +255,7 @@ pub fn parse_http_head(head: &str) -> Option<(String, u16, String, bool)> {
     Some((h, p, out, false))
 }
 
-async fn http(mut c: TcpStream, mark: u32) -> Result<()> {
+async fn http(mut c: TcpStream, side: Side) -> Result<()> {
     let mut buf = Vec::with_capacity(1024);
     let end = loop {
         let mut chunk = [0u8; 1024];
@@ -259,7 +277,7 @@ async fn http(mut c: TcpStream, mark: u32) -> Result<()> {
             .await?;
         bail!("unsupported request");
     };
-    let mut up = match dial(&host, port, mark).await {
+    let mut up = match dial(&host, port, side).await {
         Ok(u) => u,
         Err(e) => {
             c.write_all(b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n")
@@ -340,18 +358,18 @@ mod tests {
             SocketAddr::from(([0u16, 0, 0, 0, 0, 0, 0, 1], echo.port())),
             echo,
         ];
-        let mut s = dial_any(&targets, 0).await.unwrap();
+        let mut s = dial_any(&targets, Side::Default).await.unwrap();
         s.write_all(b"x").await.unwrap();
         let mut b = [0u8; 1];
         s.read_exact(&mut b).await.unwrap();
         assert_eq!(&b, b"x");
-        assert!(dial_any(&targets[..1], 0).await.is_err());
+        assert!(dial_any(&targets[..1], Side::Default).await.is_err());
     }
 
     #[tokio::test]
     async fn proxies_socks5_and_http_connect() {
         let echo = echo_server().await;
-        let gw = Gateway::start("127.0.0.1".parse().unwrap(), 0, 0).unwrap();
+        let gw = Gateway::start("127.0.0.1".parse().unwrap(), 0, Side::Default).unwrap();
 
         // SOCKS5, domain name address.
         let mut c = TcpStream::connect(gw.addr).await.unwrap();

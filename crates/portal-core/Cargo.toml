@@ -12,5 +12,9 @@ serde_json.workspace = true
 thiserror.workspace = true
 zbus.workspace = true
 
+[target.'cfg(target_os = "macos")'.dependencies]
+tokio.workspace = true
+zbus = { workspace = true, features = ["p2p"] }
+
 [dev-dependencies]
 tempfile.workspace = true

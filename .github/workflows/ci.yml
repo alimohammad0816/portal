@@ -58,3 +58,7 @@ jobs:
           bin=$(cargo test -p portald --locked --no-run --message-format=json \
             | jq -r 'select(.profile.test == true and .target.name == "portald") | .executable')
           sudo unshare -n "$bin" --ignored --test-threads=1 netns
+
+  macos:
+    name: macOS
+    uses: ./.github/workflows/macos.yml
