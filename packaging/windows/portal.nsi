@@ -176,6 +176,7 @@ Section "Uninstall"
   DeleteRegKey HKLM "${UNINSTALL}"
   DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "Portal"
   ${If} $R2 != ""
+    ExecWait '"$INSTDIR\portal-desktop.exe" --forget-passwords'
     SetShellVarContext current
     RMDir /r "$LOCALAPPDATA\io.github.alimohammad0816.Portal"
     RMDir /r "$APPDATA\io.github.alimohammad0816.Portal"

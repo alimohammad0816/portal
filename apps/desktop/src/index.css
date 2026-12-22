@@ -34,8 +34,8 @@
   --warning: oklch(0.769 0.188 70.08);
 }
 
-/* macOS rounds the window and draws its edge. */
-:root.mac {
+/* macOS and Windows round the window and draw its edge. */
+:root.framed {
   --window-radius: 0px;
 }
 

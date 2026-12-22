@@ -208,3 +208,12 @@ fn cache_dir() -> PathBuf {
         .unwrap_or_else(std::env::temp_dir)
         .join("io.github.alimohammad0816.Portal")
 }
+
+#[cfg(windows)]
+fn cache_dir() -> PathBuf {
+    std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join("io.github.alimohammad0816.Portal")
+        .join("updates")
+}

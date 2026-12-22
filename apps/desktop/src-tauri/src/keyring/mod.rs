@@ -2,16 +2,22 @@
 
 use serde::{Deserialize, Serialize};
 
+#[cfg(windows)]
+mod credentials;
 #[cfg(target_os = "macos")]
 mod keychain;
 #[cfg(target_os = "linux")]
 mod secret_service;
 
+#[cfg(windows)]
+use self::credentials as system;
 #[cfg(target_os = "macos")]
 use self::keychain as system;
 #[cfg(target_os = "linux")]
 use self::secret_service as system;
 
+#[cfg(windows)]
+pub use self::credentials::forget_all;
 pub use self::system::{forget, has, load, save};
 
 /// Keyring entries: a profile's sign-in, its private key passphrase, and
@@ -39,7 +45,7 @@ mod tests {
     /// Round trip against the real keyring of the session running the
     /// tests: `cargo test -p portal-desktop -- --ignored keyring`.
     #[tokio::test]
-    #[ignore]
+    #[cfg_attr(not(windows), ignore)]
     async fn keyring_round_trip() {
         let id = "test-profile-delete-me";
         let saved = Saved {

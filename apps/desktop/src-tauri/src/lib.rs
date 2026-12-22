@@ -3,6 +3,9 @@
 
 #[cfg(target_os = "linux")]
 mod apps;
+#[cfg(windows)]
+#[path = "start_menu.rs"]
+mod apps;
 mod keyring;
 mod latency;
 mod network;
@@ -52,7 +55,7 @@ fn connect_error(e: zbus::Error) -> String {
     format!("Couldn't connect to D-Bus: {e}")
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(not(target_os = "linux"))]
 fn connect_error(_: zbus::Error) -> String {
     "The Portal service isn't running.".into()
 }
@@ -416,6 +419,12 @@ mod apps {
     }
 }
 
+/// Whether to offer splitting by app at all.
+#[tauri::command]
+fn split_by_app() -> bool {
+    portal_core::split::by_app()
+}
+
 #[tauri::command]
 async fn list_apps() -> Result<Vec<apps::InstalledApp>, String> {
     tauri::async_runtime::spawn_blocking(apps::installed)
@@ -503,7 +512,6 @@ async fn install_update(
     daemon: State<'_, Daemon>,
     updates: State<'_, Updates>,
 ) -> Result<String, String> {
-    use std::os::fd::AsFd;
     let rel = updates
         .latest
         .lock()
@@ -540,12 +548,16 @@ async fn install_update(
             total: None,
         },
     );
-    let file = std::fs::File::open(&path).map_err(|e| e.to_string())?;
     let d = daemon.get().await?;
-    let version = d
-        .install_update(zbus::zvariant::Fd::from(file.as_fd()), &signature)
-        .await
-        .map_err(err)?;
+    #[cfg(unix)]
+    let file = std::fs::File::open(&path).map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    let package = zbus::zvariant::Fd::from(std::os::fd::AsFd::as_fd(&file));
+    #[cfg(windows)]
+    let data = tokio::fs::read(&path).await.map_err(|e| e.to_string())?;
+    #[cfg(windows)]
+    let package = data.as_slice();
+    let version = d.install_update(package, &signature).await.map_err(err)?;
     let _ = std::fs::remove_file(&path);
     Ok(version)
 }
@@ -861,7 +873,7 @@ fn update_tray(app: &AppHandle, s: &Status, profile_name: Option<&str>) {
         if was != u8::from(connected)
             && let Ok(image) = tray_image(connected)
         {
-            #[cfg(target_os = "linux")]
+            #[cfg(not(target_os = "macos"))]
             let _ = icon.set_icon(Some(image));
             #[cfg(target_os = "macos")]
             let _ = icon.set_icon_with_as_template(Some(image), true);
@@ -882,11 +894,11 @@ async fn pump_events(app: AppHandle) {
             let mut status = d.receive_status_changed().await.map_err(err)?;
             let mut log = d.receive_log_line().await.map_err(err)?;
             let mut settings = d.receive_settings_changed().await.map_err(err)?;
-            // On macOS we have the daemon's own socket, which closes when it
+            // Elsewhere we have the daemon's own socket, which closes when it
             // goes away: then all the streams end.
             #[cfg(target_os = "linux")]
             let mut owner = d.inner().receive_owner_changed().await.map_err(err)?;
-            #[cfg(target_os = "macos")]
+            #[cfg(not(target_os = "linux"))]
             let mut owner = futures_util::stream::empty::<Option<()>>();
 
             let initial: Status = parse(d.get_status().await.map_err(err)?)?;
@@ -972,10 +984,10 @@ async fn pump_events(app: AppHandle) {
     }
 }
 
-const LOST: &str = if cfg!(target_os = "macos") {
-    "The Portal service stopped."
-} else {
+const LOST: &str = if cfg!(target_os = "linux") {
     "Lost the D-Bus connection."
+} else {
+    "The Portal service stopped."
 };
 
 fn bus_name() -> &'static str {
@@ -996,6 +1008,10 @@ async fn profile_names(d: &DaemonProxy<'_>) -> std::collections::HashMap<String,
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    #[cfg(windows)]
+    if std::env::args().any(|a| a == "--forget-passwords") {
+        return keyring::forget_all();
+    }
     tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
             // A second launch: `--connect [id]` (the GNOME panel, scripts)
@@ -1033,6 +1049,7 @@ pub fn run() {
             set_settings,
             apply_split,
             update_blocklists,
+            split_by_app,
             list_apps,
             get_prefs,
             set_prefs,
@@ -1121,6 +1138,7 @@ mod tests {
         let names: Vec<String> = profiles_in(&dir)
             .iter()
             .map(|p| p.strip_prefix(&dir).unwrap().display().to_string())
+            .map(|p| p.replace('\\', "/"))
             .collect();
         std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(names, ["a.OVPN", "b.ovpn", "client.conf", "sub/c.ovpn"]);

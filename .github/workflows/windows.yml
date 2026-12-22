@@ -37,16 +37,33 @@ jobs:
         with:
           key: package
 
+      - uses: pnpm/action-setup@v4
+        with:
+          package_json_file: apps/desktop/package.json
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: apps/desktop/pnpm-lock.yaml
+
       - name: Clippy
-        run: packaging/ci/annotate.sh "Clippy" cargo clippy -p portald -p portal-cli -p portal-core --all-targets --locked -- -D warnings
+        run: |
+          mkdir -p apps/desktop/dist
+          echo '<html></html>' > apps/desktop/dist/index.html
+          packaging/ci/annotate.sh "Clippy" cargo clippy --workspace --all-targets --locked -- -D warnings
 
       - name: Tests
-        run: packaging/ci/annotate.sh "Tests" cargo test -p portald -p portal-cli -p portal-core --locked
+        run: packaging/ci/annotate.sh "Tests" cargo test --workspace --locked
 
       - name: Service and CLI
+        run: packaging/ci/annotate.sh "Service" cargo build --release --locked -p portald -p portal-cli
+
+      - name: App
+        working-directory: apps/desktop
         run: |
-          packaging/ci/annotate.sh "Service" cargo build --release --locked -p portald -p portal-cli
-          cp target/release/portal.exe target/release/portal-desktop.exe
+          pnpm install --frozen-lockfile
+          ../../packaging/ci/annotate.sh "App" pnpm tauri build --no-bundle
 
       - name: Package
         run: |
@@ -79,3 +96,10 @@ jobs:
       - name: Install, connect, split, disconnect, remove
         shell: bash
         run: packaging/ci/annotate.sh "Use on ${{ matrix.os }}" pwsh -File packaging/ci/windows-test.ps1 out/portal-*-x64-setup.exe
+
+      - name: Picture (temporary)
+        if: always()
+        shell: bash
+        run: |
+          f="$RUNNER_TEMP/portal-test/app.webp"
+          [ -f "$f" ] && base64 -w 3600 "$f" | awk '{print "::notice title=Picture " NR "::" $0}' || true

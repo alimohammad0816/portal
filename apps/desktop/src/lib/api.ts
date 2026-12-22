@@ -56,6 +56,7 @@ export const api = {
   probeLatency: (host: string, port: number, proto: string) =>
     invoke<number | null>("probe_latency", { host, port, proto }),
   getSettings: () => invoke<Settings>("get_settings"),
+  splitByApp: () => invoke<boolean>("split_by_app"),
   listApps: () => invoke<InstalledApp[]>("list_apps"),
   getPrefs: () => invoke<Prefs>("get_prefs"),
   setPrefs: (prefs: Prefs) => invoke<Prefs>("set_prefs", { prefs }),

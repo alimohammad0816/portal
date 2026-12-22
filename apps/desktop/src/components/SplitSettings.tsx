@@ -1,4 +1,4 @@
-import { Asterisk, Globe, ListFilter, MapPin, Network, Plus, RefreshCw, Search, X } from "lucide-react";
+import { Asterisk, FolderOpen, Globe, ListFilter, MapPin, Network, Plus, RefreshCw, Search, X } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 
 import { Choice } from "@/components/SecuritySettings";
@@ -11,7 +11,7 @@ import { ScrollFade } from "@/components/ui/scroll-fade";
 import { Switch } from "@/components/ui/switch";
 import { api, errorText, type InstalledApp, type Settings, type SplitSettings as Split, type Status } from "@/lib/api";
 import { groupHosts, hostKind } from "@/lib/hosts";
-import { isMac } from "@/lib/platform";
+import { isMac, isWindows, offersApps } from "@/lib/platform";
 import { cn } from "@/lib/utils";
 
 const COUNTRIES: Record<string, string> = {
@@ -48,6 +48,15 @@ function AppPicker({
     api.listApps().then(setApps).catch((e) => setError(errorText(e)));
   }, [open, apps]);
 
+  /** For programs that aren't in the Start menu. */
+  async function browse() {
+    const { open: choose } = await import("@tauri-apps/plugin-dialog");
+    const path = await choose({ title: "Choose a program", filters: [{ name: "Programs", extensions: ["exe"] }] });
+    if (typeof path !== "string" || taken.has(path)) return;
+    const name = path.replace(/^.*[\\/]/, "").replace(/\.exe$/i, "");
+    onPick({ name, path, icon: null });
+  }
+
   const shown = useMemo(() => {
     const q = query.trim().toLowerCase();
     return (apps ?? []).filter((a) => !q || a.name.toLowerCase().includes(q) || a.path.toLowerCase().includes(q));
@@ -58,7 +67,9 @@ function AppPicker({
       <DialogContent className="max-w-none content-start gap-3">
         <DialogHeader>
           <DialogTitle>Add an app</DialogTitle>
-          <DialogDescription>Its traffic, and its child processes', follows the split rules.</DialogDescription>
+          <DialogDescription>
+            {isWindows ? "Its traffic follows the split rules." : "Its traffic, and its child processes', follows the split rules."}
+          </DialogDescription>
         </DialogHeader>
         <label className="flex h-8 items-center gap-2 rounded-md border px-2.5 text-dim focus-within:border-ring">
           <Search className="size-3.5" />
@@ -95,6 +106,12 @@ function AppPicker({
             );
           })}
         </ScrollFade>
+        {isWindows && (
+          <Button size="sm" variant="outline" onClick={browse}>
+            <FolderOpen />
+            Choose a program
+          </Button>
+        )}
       </DialogContent>
     </Dialog>
   );
@@ -314,13 +331,13 @@ export function SplitSettings({
           <span className="text-xs leading-5 text-muted-foreground">
             {status.split_active
               ? `On${status.split_processes ? ` · ${status.split_processes} processes split` : ""}. Changes apply live.`
-              : `Choose ${isMac ? "sites" : "apps and sites"} that skip the VPN, or the only ones that use it.`}
+              : `Choose ${offersApps() ? "apps and sites" : "sites"} that skip the VPN, or the only ones that use it.`}
           </span>
         </Label>
         <Switch id="split-on" checked={split.enabled} onCheckedChange={(v) => set({ enabled: v })} />
       </div>
 
-      {status.split_active && !isMac && <ApplyBar pending={status.split_pending} />}
+      {status.split_active && !isMac && !isWindows && <ApplyBar pending={status.split_pending} />}
 
       <div className={cn("grid gap-3", !split.enabled && "pointer-events-none opacity-45")}>
         <div role="radiogroup" aria-label="Split mode" className="grid grid-cols-2 gap-2">
@@ -339,8 +356,8 @@ export function SplitSettings({
         </div>
 
         {/* macOS offers no way to tell apps apart without a paid developer
-            account; see the README. */}
-        {!isMac && (
+            account, and Windows none before 11 24H2; see the README. */}
+        {offersApps() && (
           <Section
             title="Apps"
             count={split.apps.length}
@@ -368,9 +385,11 @@ export function SplitSettings({
                 ))}
               </ScrollFade>
             )}
-            <p className="text-[12px] leading-4 text-dim">
-              Or start any program this way: <span className="selectable font-mono text-muted-foreground">portal bypass -- firefox</span>
-            </p>
+            {!isWindows && (
+              <p className="text-[12px] leading-4 text-dim">
+                Or start any program this way: <span className="selectable font-mono text-muted-foreground">portal bypass -- firefox</span>
+              </p>
+            )}
           </Section>
         )}
 

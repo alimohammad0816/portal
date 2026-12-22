@@ -6,10 +6,10 @@ import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 
 import { App } from "./App";
-import { isMac } from "./lib/platform";
+import { isMac, isWindows } from "./lib/platform";
 
-// macOS draws the window's frame itself (see index.css).
-document.documentElement.classList.toggle("mac", isMac);
+// These draw the window's frame themselves (see index.css).
+document.documentElement.classList.toggle("framed", isMac || isWindows);
 
 createRoot(document.getElementById("root") as HTMLElement).render(
   <StrictMode>

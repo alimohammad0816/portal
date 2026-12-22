@@ -1,6 +1,7 @@
 //! Per-user app preferences: starting on login, connecting automatically,
 //! trusted networks. Stored as JSON in the app's config directory; the
-//! login item is a standard XDG autostart entry, or a launch agent on macOS.
+//! login item is a standard XDG autostart entry, a launch agent on macOS,
+//! or a value in the registry on Windows.
 
 use std::path::PathBuf;
 
@@ -78,6 +79,15 @@ fn autostart_path() -> PathBuf {
         .join("io.github.alimohammad0816.Portal.desktop")
 }
 
+#[cfg(windows)]
+fn prefs_path() -> PathBuf {
+    std::env::var_os("APPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join("io.github.alimohammad0816.Portal")
+        .join("prefs.json")
+}
+
 pub fn load() -> Prefs {
     std::fs::read(prefs_path())
         .ok()
@@ -98,6 +108,41 @@ pub fn save(p: &Prefs) -> Result<(), String> {
     set_autostart(p.launch_at_login)
 }
 
+/// Windows starts what's listed here when the user signs in.
+#[cfg(windows)]
+fn set_autostart(on: bool) -> Result<(), String> {
+    use windows_sys::Win32::Foundation::ERROR_FILE_NOT_FOUND;
+    use windows_sys::Win32::System::Registry::{
+        HKEY_CURRENT_USER, REG_SZ, RegDeleteKeyValueW, RegSetKeyValueW,
+    };
+    let wide = |s: &str| -> Vec<u16> { s.encode_utf16().chain([0]).collect() };
+    let key = wide(r"Software\Microsoft\Windows\CurrentVersion\Run");
+    let name = wide("Portal");
+    let code = if on {
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        let command = wide(&format!("\"{}\" --hidden", exe.display()));
+        // SAFETY: the strings outlive the call, and the size is in bytes.
+        unsafe {
+            RegSetKeyValueW(
+                HKEY_CURRENT_USER,
+                key.as_ptr(),
+                name.as_ptr(),
+                REG_SZ,
+                command.as_ptr().cast(),
+                command.len() as u32 * 2,
+            )
+        }
+    } else {
+        // SAFETY: as above.
+        unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, key.as_ptr(), name.as_ptr()) }
+    };
+    match code {
+        0 | ERROR_FILE_NOT_FOUND => Ok(()),
+        e => Err(std::io::Error::from_raw_os_error(e as i32).to_string()),
+    }
+}
+
+#[cfg(unix)]
 fn set_autostart(on: bool) -> Result<(), String> {
     let path = autostart_path();
     if !on {

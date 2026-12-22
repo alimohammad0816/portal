@@ -27,6 +27,25 @@ tauri-plugin-opener = "2"
 tauri-plugin-single-instance = "2.5"
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "http2"] }
 
+[target.'cfg(windows)'.dependencies]
+# The version Tauri uses.
+windows = { version = "0.61", features = [
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
+    "Win32_Networking_NetworkListManager",
+    "Win32_Networking_WinSock",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_UI_Shell",
+] }
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_Security_Credentials",
+    "Win32_System_IO",
+    "Win32_System_Registry",
+] }
+
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
 objc2-core-location = "0.3"

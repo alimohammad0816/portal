@@ -267,6 +267,8 @@ export const mockInvoke = async (cmd: string, args: Record<string, unknown> = {}
       if (kind === "proxy") saved.delete("connection-proxy");
       return null;
     }
+    case "split_by_app":
+      return true;
     case "list_apps":
       return [
         ["Firefox", "/usr/bin/firefox"],

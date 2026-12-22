@@ -8,10 +8,12 @@ name: Release
 #   .rpm  x86_64, aarch64  Fedora, openSUSE Tumbleweed
 #   .pkg.tar.zst  x86_64  Arch, Manjaro, EndeavourOS (+ its PKGBUILD)
 #   .pkg  arm64  macOS 26+ (see macos.yml)
+#   .exe  x64  Windows 10 22H2+ (see windows.yml)
 #
 # Every package is installed in a fresh container of each distro (or on a
-# Mac) first;
-# nothing is published unless all of them pass. Pushes to main that touch
+# Mac or a Windows PC) first; nothing is published unless all of them pass.
+# Only Windows can't hold back the others: if its test fails, the release
+# goes out without its installer. Pushes to main that touch
 # packaging run the same build and tests without publishing.
 
 on:
@@ -191,10 +193,17 @@ jobs:
     if: github.ref_type == 'tag'
     uses: ./.github/workflows/macos.yml
 
+  windows:
+    name: Windows
+    if: github.ref_type == 'tag'
+    uses: ./.github/workflows/windows.yml
+
   publish:
     name: Publish
-    if: github.ref_type == 'tag'
-    needs: [build, test, macos]
+    if: >-
+      !cancelled() && github.ref_type == 'tag' && needs.build.result == 'success'
+      && needs.test.result == 'success' && needs.macos.result == 'success'
+    needs: [build, test, macos, windows]
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v5
@@ -207,6 +216,12 @@ jobs:
           pattern: packages-*
           path: out
           merge-multiple: true
+
+      - name: Leave out Windows
+        if: needs.windows.result != 'success'
+        run: |
+          rm -f out/*-setup.exe
+          echo "::warning::The Windows job didn't pass: publishing without the Windows installer."
 
       - name: Sign
         env:
@@ -228,12 +243,13 @@ jobs:
           tar -xzf "$RUNNER_TEMP/minisign.tar.gz" -C "$RUNNER_TEMP" minisign-linux/x86_64/minisign
           minisign="$RUNNER_TEMP/minisign-linux/x86_64/minisign"
           umask 077
+          shopt -s nullglob
           printf '%s\n' "$MINISIGN_SECRET_KEY" > "$RUNNER_TEMP/minisign.key"
-          for f in out/*.deb out/*.rpm out/*.pkg.tar.zst out/*.pkg; do
+          for f in out/*.deb out/*.rpm out/*.pkg.tar.zst out/*.pkg out/*.exe; do
             "$minisign" -S -s "$RUNNER_TEMP/minisign.key" -m "$f" -t "portal $VERSION $(basename "$f")"
           done
           rm -f "$RUNNER_TEMP/minisign.key"
-          for f in out/*.deb out/*.rpm out/*.pkg.tar.zst out/*.pkg; do
+          for f in out/*.deb out/*.rpm out/*.pkg.tar.zst out/*.pkg out/*.exe; do
             "$minisign" -V -p packaging/update-key.pub -m "$f"
           done
           (cd out && sha256sum * > SHA256SUMS)

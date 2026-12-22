@@ -110,7 +110,16 @@ $pathBefore = [Environment]::GetEnvironmentVariable('Path', 'Machine')
 $driversBefore = (pnputil /enum-drivers | Select-String 'ovpn-dco|oemvista').Count
 
 Section 'install'
-Check 'installs' { $p = Start-Process $Setup '/S' -Wait -PassThru; Trace "exit $($p.ExitCode)"; Trace (Get-Content "$dir\data\install.log" -ErrorAction SilentlyContinue); $p.ExitCode -eq 0 }
+# The way the README says, with this file standing in for the latest release.
+Check 'installs with the script' {
+  function Invoke-RestMethod { @{ name = 'test'; assets = @((Split-Path $script:Setup -Leaf), 'SHA256SUMS' | ForEach-Object { [pscustomobject]@{ name = $_; browser_download_url = $_ } }) } }
+  function Invoke-WebRequest($url, $OutFile, [switch]$UseBasicParsing) {
+    if ($url -eq 'SHA256SUMS') { "$((Get-FileHash $script:Setup).Hash.ToLower())  $(Split-Path $script:Setup -Leaf)" | Set-Content $OutFile } else { Copy-Item $script:Setup $OutFile }
+  }
+  try { Invoke-Expression (Get-Content "$PSScriptRoot\..\windows\install.ps1" -Raw) 6>$null } catch { Trace $_ }
+  Trace (Get-Content "$dir\data\install.log" -ErrorAction SilentlyContinue)
+  Test-Path "$dir\uninstall.exe"
+}
 Check 'service runs' { (Get-Service portald).Status -eq 'Running' }
 Check 'service answers' { Within 15 { Portal status } }
 Check 'has its adapters' { $a = Get-NetAdapter Portal, 'Portal TAP'; Trace ($a.InterfaceDescription -join ', '); $a.Count -eq 2 }
@@ -236,6 +245,63 @@ Check 'routes are as before' { Same $routesBefore (Table) }
 Check 'DNS is as before' { Within 5 { Real 'www.example.org' } }
 Check 'the internet works' { Direct http://1.0.0.1/ }
 
+Section 'the app'
+# Its window is a web page that can be asked and clicked from here.
+$env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = '--remote-debugging-port=9223'
+function Ask($method, $params) {
+  $script:asked++
+  $text = [Text.Encoding]::UTF8.GetBytes((@{ id = $asked; method = $method; params = $params } | ConvertTo-Json -Depth 5 -Compress))
+  $limit = [Threading.CancellationTokenSource]::new(20000).Token
+  $page.SendAsync($text, 'Text', $true, $limit).Wait()
+  while ($true) {
+    $got = [IO.MemoryStream]::new()
+    do {
+      $part = [byte[]]::new(65536)
+      $r = $page.ReceiveAsync([ArraySegment[byte]]::new($part), $limit).Result
+      $got.Write($part, 0, $r.Count)
+    } until ($r.EndOfMessage)
+    $reply = [Text.Encoding]::UTF8.GetString($got.ToArray()) | ConvertFrom-Json
+    if ($reply.id -eq $asked) { return $reply.result }
+  }
+}
+function Js($code) {
+  $r = Ask 'Runtime.evaluate' @{ expression = $code; awaitPromise = $true; returnByValue = $true }
+  Trace "$code -> $($r.result.value | ConvertTo-Json -Compress) $($r.exceptionDetails.exception.description)"
+  $r.result.value
+}
+function Shows($text) { Js "document.body.innerText.includes('$text')" }
+function Press($label) { Js "(b => { b?.click(); return !!b })([...document.querySelectorAll('button')].find(b => b.innerText.trim() === '$label' || b.ariaLabel === '$label'))" }
+Check 'opens' {
+  $script:gui = Start-Process "$dir\portal-desktop.exe" -PassThru
+  $ok = Within 40 {
+    $t = Invoke-RestMethod http://127.0.0.1:9223/json -ErrorAction SilentlyContinue | Where-Object type -EQ page
+    if ($t) {
+      $script:page = [Net.WebSockets.ClientWebSocket]::new()
+      $page.ConnectAsync($t[0].webSocketDebuggerUrl, [Threading.CancellationToken]::None).Wait()
+    }
+    [bool]$t
+  }
+  $gui.Refresh()
+  Trace "window '$($gui.MainWindowTitle)', exited: $($gui.HasExited)"
+  $ok -and $gui.MainWindowTitle -eq 'Portal'
+}
+Check 'lists the profiles' { Within 15 { (Shows 'Old') -and (Shows 'Not connected') } }
+Check 'its button connects' { (Press 'Connect') -and (Within 20 { StateIs connected }) }
+Check 'shows it' { Within 5 { (Shows 'Connected') -and (Shows '10.8.0.') } }
+$picture = (Ask 'Page.captureScreenshot' @{ format = 'webp'; quality = 35; captureBeyondViewport = $false }).data
+if ($picture) { [IO.File]::WriteAllBytes("$work\app.webp", [Convert]::FromBase64String($picture)) }
+Check 'its button disconnects' { (Press 'Disconnect') -and (Within 10 { StateIs disconnected }) }
+Check "offers app rules only where they work ($byApp)" {
+  $null = Press 'Settings'
+  (Within 5 { Shows 'Sites and IP ranges' }) -and (Shows 'Add app') -eq $byApp
+}
+Check 'finds programs' { (Js "window.__TAURI_INTERNALS__.invoke('list_apps').then(a => a.length)") -gt 0 }
+Check 'knows the network' { [bool](Js "window.__TAURI_INTERNALS__.invoke('current_network').then(n => n?.name)") }
+$run = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
+function StartsAtLogin($on) { Js "window.__TAURI_INTERNALS__.invoke('get_prefs').then(p => window.__TAURI_INTERNALS__.invoke('set_prefs', { prefs: { ...p, launch_at_login: $on } })).then(p => p.launch_at_login)" }
+Check 'can start with Windows' { (StartsAtLogin 'true') -and (Get-ItemProperty $run).Portal -match 'portal-desktop.exe" --hidden$' }
+Check 'closing the window keeps it running' { (Press 'Hide window') -and $(Start-Sleep 1; $gui.Refresh(); -not $gui.HasExited -and $gui.MainWindowHandle -eq 0) }
+
 Section 'always-on firewall'
 $null = Portal settings firewall=always
 Check 'refuses while disconnected' { Refused http://1.0.0.1/ }
@@ -254,8 +320,11 @@ Check 'installs over a running connection' { (Start-Process $Setup '/S' -Wait -P
 Check 'service answers again' { Within 20 { Portal status } }
 Check 'keeps profiles' { (Portal list) -and $said -match 'Test' }
 Copy-Item "$dir\data\portald.log" "$work\portald.log"
+cmdkey /generic:io.github.alimohammad0816.Portal:test /user:test /pass:test | Out-Null
 Check 'uninstalls' { Start-Process "$dir\uninstall.exe" '/S', '/PURGE' -Wait; Within 60 { -not (Test-Path $dir) }; Trace (Get-ChildItem $dir -Recurse -ErrorAction SilentlyContinue); Trace (Get-Content "$env:TEMP\portal-uninstall.log" -ErrorAction SilentlyContinue); -not (Test-Path $dir) }
 Check 'no service is left' { -not (Get-Service portald -ErrorAction SilentlyContinue) }
+Check 'no app is left' { $gui.HasExited -and -not (Get-ItemProperty $run).Portal -and -not (Test-Path "$env:APPDATA\io.github.alimohammad0816.Portal") -and -not (Test-Path "$env:LOCALAPPDATA\io.github.alimohammad0816.Portal") }
+Check 'no passwords are left' { -not (cmdkey /list | Select-String 'alimohammad0816') }
 Check 'no adapters are left' { -not (Get-NetAdapter Portal* -IncludeHidden -ErrorAction SilentlyContinue) }
 Check 'no drivers are left' { (pnputil /enum-drivers | Select-String 'ovpn-dco|oemvista').Count -eq $driversBefore }
 Check 'no rules are left' { (Rules) -eq 0 -and @(Filters).Count -eq 0 -and -not (Get-NetFirewallRule -DisplayName Portal -ErrorAction SilentlyContinue) }

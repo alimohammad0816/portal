@@ -7,11 +7,15 @@ use serde::Serialize;
 mod mac;
 #[cfg(target_os = "linux")]
 mod network_manager;
+#[cfg(windows)]
+mod nlm;
 
 #[cfg(target_os = "macos")]
 pub use self::mac::{allow_names, current, watch};
 #[cfg(target_os = "linux")]
 pub use self::network_manager::{current, watch};
+#[cfg(windows)]
+pub use self::nlm::{current, watch};
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct Network {
