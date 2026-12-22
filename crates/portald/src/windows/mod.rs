@@ -62,8 +62,8 @@ pub fn remember_servers(dir: &Path, ips: &[std::net::IpAddr]) {
     }
 }
 
-/// Remove the routes of an OpenVPN that was killed: those into the tunnel,
-/// and the servers' own, which would lead nowhere on another network.
+/// Remove what an OpenVPN that was killed leaves: the tunnel's addresses and
+/// routes, and the servers' own routes, which would lead nowhere on another network.
 pub fn remove_routes(dir: &Path) {
     let servers = std::fs::read_to_string(dir.join(SERVERS_FILE)).unwrap_or_default();
     let servers: Vec<std::net::IpAddr> = servers.lines().filter_map(|l| l.parse().ok()).collect();
@@ -75,6 +75,19 @@ pub fn remove_routes(dir: &Path) {
             && let Err(e) = iphlp::delete_route(r.dest, r.hop)
         {
             tracing::debug!("deleting {:?}: {e:#}", r.dest);
+        }
+    }
+    // Its addresses too, except the ones Windows gives every adapter.
+    let link_local = |ip: &std::net::IpAddr| match ip {
+        std::net::IpAddr::V4(ip) => ip.is_link_local(),
+        std::net::IpAddr::V6(ip) => ip.is_unicast_link_local(),
+    };
+    for a in iphlp::addresses().unwrap_or_default() {
+        if tunnels.contains(&a.luid)
+            && !link_local(&a.ip)
+            && let Err(e) = iphlp::delete_address(&a)
+        {
+            tracing::debug!("deleting {}: {e:#}", a.ip);
         }
     }
 }

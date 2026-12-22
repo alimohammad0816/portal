@@ -125,6 +125,22 @@ pub fn addresses() -> Result<Vec<Address>> {
     }
 }
 
+/// Take an address off its adapter, and the routes it brought with it.
+pub fn delete_address(a: &Address) -> Result<()> {
+    // SAFETY: a plain structure, filled in by the call; it outlives both.
+    let code = unsafe {
+        let mut row: MIB_UNICASTIPADDRESS_ROW = std::mem::zeroed();
+        InitializeUnicastIpAddressEntry(&mut row);
+        row.InterfaceLuid.Value = a.luid;
+        row.Address = from_ip(a.ip);
+        DeleteUnicastIpAddressEntry(&row)
+    };
+    match code {
+        ERROR_NOT_FOUND | ERROR_FILE_NOT_FOUND => Ok(()),
+        code => check(code, "removing an address"),
+    }
+}
+
 /// Where a route's packets go next.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Hop {
