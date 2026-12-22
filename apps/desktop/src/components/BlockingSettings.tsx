@@ -1,11 +1,12 @@
 import { AlertCircle, Bug, Dices, Eye, EyeOff, Fish, Loader2, Pickaxe, RefreshCw, Share2, ShieldOff } from "lucide-react";
 import { useState } from "react";
 
-import { HostList, hostKey, hostKind, Section, validHost } from "@/components/SplitSettings";
+import { HostList, Section } from "@/components/SplitSettings";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
 import { api, errorText, type BlockingSettings as Blocking, type BlocklistStatus, type Settings, type Status } from "@/lib/api";
+import { hostKey, hostKind, validHost } from "@/lib/hosts";
 import { formatAgo } from "@/lib/format";
 import { cn } from "@/lib/utils";
 

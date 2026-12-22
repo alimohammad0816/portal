@@ -2,6 +2,7 @@ import { Asterisk, Globe, ListFilter, MapPin, Network, Plus, RefreshCw, Search, 
 import { useEffect, useMemo, useState } from "react";
 
 import { Choice } from "@/components/SecuritySettings";
+import { SitesDialog } from "@/components/SitesDialog";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
@@ -9,6 +10,7 @@ import { Label } from "@/components/ui/label";
 import { ScrollFade } from "@/components/ui/scroll-fade";
 import { Switch } from "@/components/ui/switch";
 import { api, errorText, type InstalledApp, type Settings, type SplitSettings as Split, type Status } from "@/lib/api";
+import { groupHosts, hostKind } from "@/lib/hosts";
 import { cn } from "@/lib/utils";
 
 const COUNTRIES: Record<string, string> = {
@@ -17,13 +19,6 @@ const COUNTRIES: Record<string, string> = {
   US: "United States", CA: "Canada", FR: "France",
 };
 
-export function hostKind(h: string): "CIDR" | "IP" | "Wildcard" | "Domain" {
-  if (h.includes("/")) return "CIDR";
-  if (/^[0-9.]+$/.test(h) || (h.includes(":") && /^[0-9a-fA-F:.]+$/.test(h))) return "IP";
-  if (h.startsWith("*.")) return "Wildcard";
-  return "Domain";
-}
-
 const KIND_ICON = { Domain: Globe, Wildcard: Asterisk, IP: MapPin, CIDR: Network } as const;
 const KIND_TITLE = {
   Domain: "only this name",
@@ -31,22 +26,6 @@ const KIND_TITLE = {
   IP: "IP address",
   CIDR: "network",
 } as const;
-
-/** Rules that mean the same: case and a trailing dot don't matter. */
-export function hostKey(h: string): string {
-  return h.toLowerCase().replace(/\.$/, "");
-}
-
-export function validHost(h: string): boolean {
-  const kind = hostKind(h);
-  if (kind === "CIDR") {
-    const [addr, len] = h.split("/");
-    const n = Number(len);
-    return /^[0-9a-fA-F:.]+$/.test(addr) && Number.isInteger(n) && n >= 0 && n <= (addr.includes(":") ? 128 : 32);
-  }
-  if (kind === "IP") return true;
-  return /^(\*\.)?[a-zA-Z0-9_-]+(\.[a-zA-Z0-9_-]+)*\.?$/.test(h);
-}
 
 function AppPicker({
   open,
@@ -288,6 +267,20 @@ function ApplyBar({ pending }: { pending: boolean }) {
   );
 }
 
+/** The first few sites by name; the rest are a click away. */
+function SitesSummary({ hosts }: { hosts: string[] }) {
+  const { sites, addresses } = groupHosts(hosts);
+  const names = [...sites.map((g) => (g.site.includes(".") ? g.site : `*.${g.site}`)), ...addresses];
+  if (names.length === 0) return <p className="text-xs text-dim">No sites yet.</p>;
+  const more = names.length - 4;
+  return (
+    <p className="text-xs leading-5 text-muted-foreground">
+      <span className="font-mono">{names.slice(0, 4).join(", ")}</span>
+      {more > 0 && ` and ${more} more`}
+    </p>
+  );
+}
+
 export function SplitSettings({
   settings,
   status,
@@ -300,27 +293,8 @@ export function SplitSettings({
   const split = settings.split;
   const set = (patch: Partial<Split>) => onChange({ ...settings, split: { ...split, ...patch } });
   const [pickerOpen, setPickerOpen] = useState(false);
-  const [host, setHost] = useState("");
-  const [hostError, setHostError] = useState<string | null>(null);
+  const [sitesOpen, setSitesOpen] = useState(false);
   const [country, setCountry] = useState("");
-
-  function addHost() {
-    const items = host
-      .split(/[\s,]+/)
-      .map((h) => h.trim())
-      .filter(Boolean);
-    if (items.length === 0) return;
-    const bad = items.find((h) => !validHost(h));
-    if (bad) {
-      setHostError(`${bad} isn't a domain, IP address or network.`);
-      return;
-    }
-    const next = [...split.hosts];
-    for (const h of items) if (!next.some((x) => hostKey(x) === hostKey(h))) next.push(h);
-    set({ hosts: next });
-    setHost("");
-    setHostError(null);
-  }
 
   function addCountry(code: string) {
     const c = code.trim().toUpperCase();
@@ -398,28 +372,15 @@ export function SplitSettings({
         <Section
           title="Sites and IP ranges"
           count={split.hosts.length}
-          hint="example.com is just that name; *.example.com covers its subdomains, *.ir a whole TLD."
-        >
-          <div className="flex gap-2">
-            <Input
-              value={host}
-              onChange={(e) => {
-                setHost(e.target.value);
-                setHostError(null);
-              }}
-              onKeyDown={(e) => e.key === "Enter" && addHost()}
-              placeholder="e.g. *.ir, example.com, 10.0.0.0/8"
-              aria-label="Domain, IP address or network"
-              className="h-8 font-mono text-xs"
-            />
-            <Button size="sm" onClick={addHost}>
-              Add
+          hint={exclude ? "These sites skip the VPN." : "Only these sites use the VPN."}
+          action={
+            <Button size="sm" variant="outline" onClick={() => setSitesOpen(true)}>
+              {split.hosts.length > 0 ? <ListFilter /> : <Plus />}
+              {split.hosts.length > 0 ? "Manage" : "Add sites"}
             </Button>
-          </div>
-          {hostError && <p className="text-xs text-destructive">{hostError}</p>}
-          {split.hosts.length > 0 && (
-            <HostList hosts={split.hosts} onRemove={(h) => set({ hosts: split.hosts.filter((x) => x !== h) })} />
-          )}
+          }
+        >
+          <SitesSummary hosts={split.hosts} />
         </Section>
 
         <Section
@@ -469,6 +430,13 @@ export function SplitSettings({
         </p>
       </div>
 
+      <SitesDialog
+        open={sitesOpen}
+        onOpenChange={setSitesOpen}
+        hosts={split.hosts}
+        exclude={exclude}
+        onChange={(hosts) => set({ hosts })}
+      />
       <AppPicker
         open={pickerOpen}
         onOpenChange={setPickerOpen}

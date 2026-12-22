@@ -314,13 +314,13 @@ export function SettingsDialog({
 }) {
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="max-w-none content-start gap-3">
+      <DialogContent className="max-w-none grid-cols-[minmax(0,1fr)] content-start gap-3">
         <DialogHeader>
           <DialogTitle>Settings</DialogTitle>
           <DialogDescription>Changes apply right away, without reconnecting.</DialogDescription>
         </DialogHeader>
         <Tabs value={tab} onValueChange={onTabChange}>
-          <TabsList className="w-full [&_[data-slot=tabs-trigger]]:px-1.5">
+          <TabsList className="w-full [&_[data-slot=tabs-trigger]]:px-0.5">
             <TabsTrigger value="split">Split</TabsTrigger>
             <TabsTrigger value="blocking">Blocking</TabsTrigger>
             <TabsTrigger value="firewall">Network</TabsTrigger>

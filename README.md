@@ -6,7 +6,7 @@ split tunneling and a kill switch that apply without reconnecting.
 
 <p align="center">
   <img src="docs/screenshots/main.png" width="260" alt="Main window, connected to Frankfurt">
-  <img src="docs/screenshots/split.png" width="260" alt="Split tunneling settings: apps, site rules and the Apply bar">
+  <img src="docs/screenshots/split.png" width="260" alt="Split tunneling settings: mode, apps, sites and countries">
   <img src="docs/screenshots/network.png" width="260" alt="Kill switch and network settings">
 </p>
 
