@@ -1,0 +1,46 @@
+name: Windows use (temporary)
+
+on:
+  push:
+    branches: [windows-port-test]
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  use:
+    name: Use on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2025, windows-2022]
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: packages-windows
+          path: out
+          run-id: 51115651840
+          github-token: ${{ github.token }}
+
+      - name: Install, connect, split, disconnect, remove
+        shell: bash
+        run: packaging/ci/annotate.sh "Use on ${{ matrix.os }}" pwsh -File packaging/ci/windows-test.ps1 out/portal-*-x64-setup.exe
+
+      - name: Picture of main (temporary)
+        if: always()
+        shell: bash
+        run: |
+          f="$RUNNER_TEMP/portal-test/main.webp"
+          [ -f "$f" ] && base64 -w 3600 "$f" | awk '{print "::notice title=main " NR "::" $0}' || true
+
+      - name: Picture of settings (temporary)
+        if: always()
+        shell: bash
+        run: |
+          f="$RUNNER_TEMP/portal-test/settings.webp"
+          [ -f "$f" ] && base64 -w 3600 "$f" | awk '{print "::notice title=settings " NR "::" $0}' || true

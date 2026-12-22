@@ -93,11 +93,7 @@ jobs:
 
       - name: Install, connect, split, disconnect, remove
         shell: bash
-        # By way of a file: what a test starts could hold on to a pipe.
-        run: |
-          code=0
-          timeout -k 10 900 pwsh -File packaging/ci/windows-test.ps1 out/portal-*-x64-setup.exe > use.log 2>&1 || code=$?
-          packaging/ci/annotate.sh "Use on ${{ matrix.os }}" sh -c "cat use.log; exit $code"
+        run: packaging/ci/annotate.sh "Use on ${{ matrix.os }}" pwsh -File packaging/ci/windows-test.ps1 out/portal-*-x64-setup.exe
 
       - name: Picture of main (temporary)
         if: always()

@@ -4,7 +4,7 @@
 # needs administrator rights, so it's for CI runners.
 #
 #   packaging/ci/windows-test.ps1 portal-x.y.z-x64-setup.exe
-param([Parameter(Mandatory)][string]$Setup)
+param([Parameter(Mandatory)][string]$Setup, [switch]$Really)
 $ProgressPreference = 'SilentlyContinue'
 $PSNativeCommandUseErrorActionPreference = $false
 $Setup = (Resolve-Path $Setup).Path
@@ -12,6 +12,33 @@ $dir = "$env:ProgramFiles\Portal"
 $cli = "$dir\bin\portal.exe"
 $work = "$env:RUNNER_TEMP\portal-test"
 New-Item -ItemType Directory -Force $work | Out-Null
+
+# A test that got stuck could leave the PC without internet, and GitHub
+# without an answer. So another PowerShell does the work, for so long.
+if (-not $Really) {
+  $p = Start-Process pwsh "-NoProfile -File `"$PSCommandPath`" `"$Setup`" -Really" -PassThru -WindowStyle Hidden `
+    -RedirectStandardOutput "$work\out.txt" -RedirectStandardError "$work\err.txt"
+  $null = $p.Handle
+  $code = if ($p.WaitForExit(9 * 60000)) { $p.ExitCode } else {
+    $state = & {
+      '--- stuck; the state at that point'
+      Get-Process portal, portald, openvpn, tapctl, pnputil, curl, wsl, portal-desktop, *setup* -ErrorAction SilentlyContinue | ForEach-Object { "$($_.Id) $($_.Name) since $($_.StartTime.ToString('T')) $($_.CommandLine)" }
+      Get-Content "$dir\data\portald.log" -Tail 30 -ErrorAction SilentlyContinue
+      Get-NetAdapter -IncludeHidden Portal*, eth*, vEth* -ErrorAction SilentlyContinue | ForEach-Object { "$($_.Name): $($_.Status)" }
+    }
+    $p.Kill($true)
+    1
+  }
+  sc.exe config portald start= disabled | Out-Null
+  Stop-Process -Name portald, openvpn, portal, portal-desktop -Force -ErrorAction SilentlyContinue
+  if (Test-Path "$dir\portald.exe") { $u = Start-Process "$dir\portald.exe" uninstall -PassThru -WindowStyle Hidden; $null = $u.WaitForExit(60000) }
+  Get-Content "$work\out.txt"
+  Get-Content "$work\err.txt" -Tail 10
+  $state
+  curl.exe -s -m 10 -o NUL -w 'internet afterwards: %{http_code}\n' https://api.github.com/
+  exit $code
+}
+
 $build = [Environment]::OSVersion.Version.Build
 $byApp = $build -ge 26100
 $start = Get-Date
