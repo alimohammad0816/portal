@@ -1,0 +1,49 @@
+name: Retry without a Mac
+
+# GitHub often has few Macs free and cancels a job after 15 minutes in the
+# queue. This asks again until one takes CI's macOS job. A job that did start
+# is never repeated, so real failures stay failures.
+
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [main]
+
+permissions:
+  actions: write
+
+concurrency:
+  group: retry-${{ github.event.workflow_run.id }}
+
+jobs:
+  retry:
+    name: Ask for a Mac again
+    # "cancelled" would be a person's doing.
+    if: github.event.workflow_run.conclusion == 'failure'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    steps:
+      - name: Re-run jobs that never started
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN: repos/${{ github.repository }}/actions/runs/${{ github.event.workflow_run.id }}
+          JOBS: repos/${{ github.repository }}/actions/jobs
+        run: |
+          while true; do
+            state=$(gh api "$RUN" --jq '"\(.status) \(.conclusion)"') || state=unknown
+            echo "$(date +%T) $state"
+            case "$state" in
+              "completed failure")
+                if jobs=$(gh api "$RUN/jobs?per_page=100" \
+                    --jq '.jobs[] | select(.conclusion == "cancelled" and .steps == []) | .id'); then
+                  if [ -z "$jobs" ]; then echo "Every job ran."; exit; fi
+                  for job in $jobs; do
+                    echo "Job $job never started; asking again"
+                    gh api -X POST "$JOBS/$job/rerun" || true
+                  done
+                fi ;;
+              completed*) exit ;;
+            esac
+            sleep 60
+          done

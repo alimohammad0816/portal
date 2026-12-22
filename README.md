@@ -267,8 +267,9 @@ switch, split tunneling, recovery after a crash, and that disconnecting and
 uninstalling leave nothing behind. CI does this for every push to `main`, and
 a release waits for the run of its commit and publishes that package.
 
-If GitHub had no Mac free, CI fails with "not acquired by Runner": re-run its
-failed jobs, then those of the release. To publish an existing tag with the
+If GitHub has no Mac free, CI fails with "not acquired by Runner".
+`.github/workflows/retry.yml` then asks again by itself for up to five hours,
+and a release waits for it. To publish an existing tag with the
 current workflow, choose **Run workflow** on the Release workflow and enter
 the tag.
 

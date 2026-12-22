@@ -212,7 +212,7 @@ jobs:
     # another Mac.
     if: inputs.tag || github.ref_type == 'tag'
     runs-on: ubuntu-24.04
-    timeout-minutes: 180
+    timeout-minutes: 330
     steps:
       - name: Wait for CI
         id: ci
@@ -227,7 +227,13 @@ jobs:
               "repos/$REPO/actions/workflows/ci.yml/runs?head_sha=$sha&event=push&branch=main" \
               --jq '.workflow_runs[0] // {} | "\(.id) \(.status) \(.conclusion)"') || true
             echo "CI run $id: $status $result"
-            if [ "$status" = completed ]; then break; fi
+            if [ "$status" = completed ]; then
+              # No Mac was free: retry.yml asks again.
+              waiting=$(gh api "repos/$REPO/actions/runs/$id/jobs?per_page=100" \
+                --jq '[.jobs[] | select(.conclusion == "cancelled" and .steps == [])] | length') || waiting=1
+              if [ "$result" != failure ] || [ "$waiting" = 0 ]; then break; fi
+              echo "$waiting job(s) never started; waiting for the retry"
+            fi
             sleep 60
           done
           # What didn't pass; Windows' jobs only decide about its installer.
