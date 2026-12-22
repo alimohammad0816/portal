@@ -13,6 +13,9 @@ name: Release
 # Mac) first;
 # nothing is published unless all of them pass. Pushes to main that touch
 # packaging run the same build and tests without publishing.
+#
+# If a release got stuck on something that isn't its own fault, "Run
+# workflow" with its tag publishes that same source with today's workflow.
 
 on:
   push:
@@ -23,9 +26,18 @@ on:
       - "packaging/**"
       - "apps/desktop/src-tauri/tauri.conf.json"
   workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing tag to publish, like v0.2.0 (empty: only build and test)"
 
 permissions:
   contents: write
+  # For the macOS package, which comes from the CI run.
+  actions: read
+
+env:
+  # The tag to publish, if any.
+  TAG: ${{ inputs.tag || (github.ref_type == 'tag' && github.ref_name || '') }}
 
 jobs:
   build:
@@ -44,13 +56,15 @@ jobs:
       version: ${{ steps.version.outputs.version }}
     steps:
       - uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.tag }}
 
       - name: Version
         id: version
         run: |
           v=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
-          if [ "$GITHUB_REF_TYPE" = tag ] && [ "v$v" != "$GITHUB_REF_NAME" ]; then
-            echo "::error::Tag $GITHUB_REF_NAME doesn't match version $v in Cargo.toml"
+          if [ -n "$TAG" ] && [ "v$v" != "$TAG" ]; then
+            echo "::error::Tag $TAG doesn't match version $v in Cargo.toml"
             exit 1
           fi
           echo "version=$v" >> "$GITHUB_OUTPUT"
@@ -111,6 +125,8 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.tag }}
 
       - uses: actions/download-artifact@v4
         with:
@@ -161,6 +177,8 @@ jobs:
           - { arch: arm64, image: "fedora:latest", kind: rpm, artifact: packages-arm64 }
     steps:
       - uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.tag }}
 
       - uses: actions/download-artifact@v4
         with:
@@ -186,19 +204,58 @@ jobs:
           cat log.txt
 
   macos:
-    name: macOS
-    # CI runs it for other pushes.
-    if: github.ref_type == 'tag'
-    uses: ./.github/workflows/macos.yml
+    name: macOS package from CI
+    # Free Macs are scarce, and CI builds and tests the package of every
+    # commit on main anyway. So wait for that run instead of asking for
+    # another Mac.
+    if: inputs.tag || github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - name: Wait for CI
+        id: ci
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          sha=$(gh api "repos/$REPO/commits/$TAG" --jq .sha)
+          echo "$TAG is $sha"
+          while true; do
+            read -r id status result < <(gh api \
+              "repos/$REPO/actions/workflows/ci.yml/runs?head_sha=$sha&event=push&branch=main" \
+              --jq '.workflow_runs[0] // {} | "\(.id) \(.status) \(.conclusion)"') || true
+            echo "CI run $id: $status $result"
+            if [ "$status" = completed ]; then break; fi
+            sleep 60
+          done
+          if [ "$result" != success ]; then
+            echo "::error::CI ended with '$result' for this commit. Re-run its failed jobs (https://github.com/$REPO/actions/runs/$id), then this one."
+            exit 1
+          fi
+          echo "run=$id" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: packages-macos
+          path: out
+          run-id: ${{ steps.ci.outputs.run }}
+          github-token: ${{ github.token }}
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: packages-macos
+          path: out/*
+          if-no-files-found: error
 
   publish:
     name: Publish
-    if: github.ref_type == 'tag'
+    if: inputs.tag || github.ref_type == 'tag'
     needs: [build, test, macos]
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v5
         with:
+          ref: ${{ inputs.tag }}
           # Every commit and tag, for the release notes.
           fetch-depth: 0
 
@@ -241,11 +298,12 @@ jobs:
       # GitHub's generated notes list pull requests, and this repo commits
       # to main, so they'd only hold a link. The update dialog shows these.
       - name: Release notes
-        run: scripts/release-notes.sh "$GITHUB_REF_NAME" "$GITHUB_REPOSITORY" | tee "$RUNNER_TEMP/notes.md"
+        run: scripts/release-notes.sh "$TAG" "$GITHUB_REPOSITORY" | tee "$RUNNER_TEMP/notes.md"
 
       - name: Publish
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ env.TAG }}
           name: Portal ${{ needs.build.outputs.version }}
           body_path: ${{ runner.temp }}/notes.md
           files: out/*
