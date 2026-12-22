@@ -116,8 +116,13 @@ function Real($name) { $ip = AddressOf $name; $ip -match '^\d+\.' -and $ip -notl
 function Up($name) { (Get-NetAdapter $name -ErrorAction SilentlyContinue).Status -eq 'Up' }
 function Routes { (Get-NetRoute -PolicyStore ActiveStore | Where-Object { $_.RouteMetric -eq 5470 }).Count }
 function Table { Get-NetRoute -PolicyStore ActiveStore | Where-Object DestinationPrefix -NotMatch '^(ff|224|255|fe80)' | ForEach-Object { "$($_.DestinationPrefix) $($_.NextHop) $($_.InterfaceAlias)" } | Sort-Object }
-# By their provider: a rule in Windows Firewall is called Portal too.
-function Filters($before = 0, $after = 0) { netsh wfp show filters file=- verbose=on 2>&1 | Select-String -SimpleMatch '<providerKey>{5b7a2b1e-7d2c-4a51-9d57-70f7a1005470}</providerKey>' -Context $before, $after }
+# By their provider, which itself stays listed: a rule in Windows Firewall
+# is called Portal too.
+function Filters {
+  $all = netsh wfp show filters file=- verbose=on | Out-String
+  $all = [regex]::Match($all, '(?s)<filters.*</filters>').Value
+  [regex]::Matches($all, '<providerKey>\{5b7a2b1e-7d2c-4a51-9d57-70f7a1005470\}</providerKey>')
+}
 # Ask a DNS server oneself, like programs that don't use the system's
 # resolver: the address it gave, or 'nothing'.
 function Lookup($name, $server) {
@@ -336,7 +341,7 @@ Section 'after disconnecting'
 $null = Portal connect Test
 Check 'disconnects' { Portal disconnect }
 Check 'is disconnected' { Within 10 { StateIs disconnected } }
-Check 'no rules are left' { $n = (Rules); $f = @(Filters).Count; Trace "$n DNS, $f firewall"; if ($f) { Trace (((Filters 25 40)[0].Context | ForEach-Object { $_.PreContext + $_.PostContext }) -replace '\s+', '' -join ' ') }; $n -eq 0 -and $f -eq 0 }
+Check 'no rules are left' { $n = (Rules); $f = @(Filters).Count; Trace "$n DNS, $f firewall"; $n -eq 0 -and $f -eq 0 }
 Check 'routes are as before' { Same $routesBefore (Table) }
 Check 'DNS is as before' { Within 5 { Real 'www.example.org' } }
 Check 'the internet works' { Direct http://1.0.0.1/ }
@@ -374,16 +379,16 @@ function Press($label) { Js "(b => { b?.click(); return !!b })([...document.quer
 Check 'opens' {
   $script:gui = Start-Process "$dir\portal-desktop.exe" -PassThru
   $ok = Within 40 {
-    try { $t = Invoke-RestMethod http://127.0.0.1:9223/json | Where-Object type -EQ page } catch { $t = $null }
+    try { $t = @(Invoke-RestMethod http://127.0.0.1:9223/json).Where{ $_.type -eq 'page' } } catch { $t = $null; $why = "$_" }
     if ($t) {
       $script:page = [Net.WebSockets.ClientWebSocket]::new()
       $page.ConnectAsync($t[0].webSocketDebuggerUrl, [Threading.CancellationToken]::None).Wait()
     }
-    [bool]$t
+    $page.State -eq 'Open'
   }
   $gui.Refresh()
   Trace "window '$($gui.MainWindowTitle)', exited: $($gui.HasExited)"
-  if (-not $ok) { Get-Process msedgewebview2 -ErrorAction SilentlyContinue | Where-Object CommandLine -NotLike '*--type=*' | ForEach-Object { Trace $_.CommandLine } }
+  if (-not $ok) { Trace "$why $((Invoke-WebRequest http://127.0.0.1:9223/json).Content)"; Get-Process msedgewebview2 -ErrorAction SilentlyContinue | Where-Object CommandLine -NotLike '*--type=*' | ForEach-Object { Trace $_.CommandLine } }
   $ok -and $gui.MainWindowTitle -eq 'Portal'
 }
 Check 'lists the profiles' { Within 15 { (Shows 'Old') -and (Shows 'Not connected') } }
