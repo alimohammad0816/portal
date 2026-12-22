@@ -58,7 +58,7 @@ function Check($name, [scriptblock]$test) {
   else {
     $script:failed += $name
     "FAIL  {0} ({1:n1}s)" -f $name, $took
-    $script:trace | Select-Object -Last $(if ($name -match '^(test server|uninstalls)') { 24 } else { 4 }) | ForEach-Object { "      $_" }
+    $script:trace | Select-Object -Last $(if ($name -match '^(test server|uninstalls|connects)') { 24 } else { 4 }) | ForEach-Object { "      $_" }
   }
 }
 function Section($name) {
@@ -225,6 +225,24 @@ function FullTunnel {
   Check 'IPv6 too' { Tunneled 'http://[2a01::5]/' }
 }
 Check 'imports a profile' { (Portal import "$work\Test.ovpn") -and (Portal import "$work\Old.ovpn") }
+Check 'connects at once, every time' {
+  $good = $true
+  foreach ($i in 1..10) {
+    $from = Get-Date
+    $ok = Portal connect Test
+    $took = ((Get-Date) - $from).TotalSeconds
+    if (-not $ok -or $took -gt 3) {
+      $good = $false
+      Trace ("try {0} took {1:n1}s" -f $i, $took)
+      $null = Portal log
+      $said.Split("`n") | Select-Object -Last 22 | ForEach-Object { Trace $_ }
+      break
+    }
+    $null = Portal disconnect
+  }
+  $good
+}
+$null = Portal disconnect
 
 if (Doing 1) {
 Section 'full tunnel'
@@ -357,7 +375,7 @@ function Ask($method, $params) {
   $script:asked++
   $text = [Text.Encoding]::UTF8.GetBytes((@{ id = $asked; method = $method; params = $params } | ConvertTo-Json -Depth 5 -Compress))
   $limit = [Threading.CancellationTokenSource]::new(20000).Token
-  $page.SendAsync($text, 'Text', $true, $limit).Wait()
+  $page.SendAsync([ArraySegment[byte]]::new($text), [Net.WebSockets.WebSocketMessageType]::Text, $true, $limit).Wait()
   while ($true) {
     $got = [IO.MemoryStream]::new()
     do {
