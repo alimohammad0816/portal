@@ -38,11 +38,13 @@ socket (state, traffic counters, credential prompts, logs) and broadcasts
 
 `portald` runs OpenVPN as root, so an imported profile could otherwise run
 code as root. Imports are sanitized: script hooks (`up`, `down`,
-`script-security`, `plugin`, ...), management and logging directives, and
-anything that reads or writes an arbitrary path are rejected. Keys and
-certificates must be inline; the app and CLI read referenced files as the
-user and embed them before sending the profile to the daemon. The same
-checks apply to a profile's extra options.
+`script-security`, ...), options that load a library (`plugin`, `engine`,
+`providers`, `pkcs11-providers`, `show-pkcs11-ids`), management and logging
+directives, and anything that reads or writes an arbitrary path are rejected.
+Keys and certificates must be inline; the app and CLI read referenced files
+as the user and embed them before sending the profile to the daemon. The same
+checks apply to a profile's extra options, and again each time a saved
+profile connects.
 
 ## Sign-in
 
@@ -243,8 +245,7 @@ Not available on Windows:
   the ones it starts, and apps from the Microsoft Store can't be picked.
 - `portal bypass`.
 - **Apply** for open connections: as on macOS, rules take effect right away.
-- **Bridged (`tap`) profiles**, and profiles that load an engine, a provider
-  or a PKCS#11 library.
+- **Bridged (`tap`) profiles.**
 - The GNOME quick settings tile; Portal sits in the notification area.
 
 ## Releases and updates

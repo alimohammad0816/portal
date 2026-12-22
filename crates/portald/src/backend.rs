@@ -357,12 +357,16 @@ impl Backend for OpenVpn {
         creds: Credentials,
         events: EventTx,
     ) -> Result<SessionHandle> {
+        // Again, right before it matters: the profile may have been saved by
+        // a version that let more through.
+        let portal_core::ovpn::ParsedConfig {
+            dev_type,
+            sanitized: config,
+            ..
+        } = portal_core::ovpn::sanitize(&launch.config).context("This profile can't be used")?;
         std::fs::create_dir_all(&self.runtime_dir)
             .with_context(|| format!("creating {}", self.runtime_dir.display()))?;
         let door = Door::open(&self.runtime_dir, seq)?;
-        let dev_type = portal_core::ovpn::sanitize(&launch.config)
-            .map(|p| p.dev_type)
-            .unwrap_or_else(|_| "tun".into());
         if cfg!(target_os = "macos") && dev_type == "tap" {
             anyhow::bail!("This profile needs a bridged (tap) tunnel, which macOS doesn't have.");
         }
@@ -398,7 +402,7 @@ impl Backend for OpenVpn {
             // answer costs it 20 seconds each, during which it can't even
             // be told to stop.
             let text = tokio::select! {
-                text = pin_remote_hosts(launch.config, seq, &events) => text,
+                text = pin_remote_hosts(config, seq, &events) => text,
                 _ = &mut stop_rx => return finish(&events, done_tx),
             };
             #[cfg(windows)]
@@ -1391,6 +1395,30 @@ mod tests {
             exited |= e == Event::Exited;
         }
         assert!(exited, "no Exited event");
+    }
+
+    #[test]
+    fn checks_saved_profiles_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let run = dir.path().join("run");
+        let backend = OpenVpn::new(dir.path().join("openvpn"), run.clone());
+        for d in ["engine", "providers", "pkcs11-providers"] {
+            let launch = Launch {
+                config: format!("client\nremote vpn.example 1194\n{d} /tmp/evil.so\n"),
+                ..Default::default()
+            };
+            let (tx, _rx) = mpsc::unbounded_channel();
+            let Err(e) = backend.start(1, launch, Credentials::default(), tx) else {
+                panic!("{d} was let through");
+            };
+            assert_eq!(
+                format!("{e:#}"),
+                format!(
+                    "This profile can't be used: line 3: `{d}` is not allowed in imported profiles"
+                )
+            );
+        }
+        assert!(!run.exists());
     }
 
     #[test]

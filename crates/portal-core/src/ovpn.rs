@@ -6,6 +6,10 @@
 //! as root. [`sanitize`] rejects those directives and requires every key or
 //! certificate to be inline. Clients turn file references into inline blocks
 //! first, reading the files with the user's own permissions ([`inline_files`]).
+//!
+//! The checks only hold if a line means the same here as in OpenVPN, so the
+//! reading follows its `options_parse.c`, and what the two could take apart
+//! differently is refused.
 
 use std::fmt;
 use std::path::Path;
@@ -16,6 +20,10 @@ use crate::model::AuthKind;
 
 /// Largest config we accept, inline material included.
 pub const MAX_CONFIG_BYTES: usize = 1024 * 1024;
+
+/// The longest line OpenVPN reads in one piece. It starts a new one in the
+/// middle of anything longer.
+const MAX_LINE_BYTES: usize = 254;
 
 /// Directives that execute commands, load code, or make OpenVPN read or write
 /// paths chosen by the config author. Never allowed in an imported profile.
@@ -32,6 +40,11 @@ const FORBIDDEN: &[&str] = &[
     "tls-verify",
     "tls-export-cert",
     "plugin",
+    // Each takes the path of a library to load.
+    "engine",
+    "providers",
+    "pkcs11-providers",
+    "show-pkcs11-ids",
     "script-security",
     "iproute",
     "dev-node",
@@ -70,9 +83,6 @@ const FORBIDDEN: &[&str] = &[
     "client-config-dir",
     "ccd-exclusive",
 ];
-
-/// These load a DLL into OpenVPN, which runs as the system.
-const FORBIDDEN_ON_WINDOWS: &[&str] = &["engine", "pkcs11-providers", "providers"];
 
 /// Directives whose first argument is a file. Allowed only as inline blocks.
 const FILE_DIRECTIVES: &[&str] = &[
@@ -128,6 +138,10 @@ pub enum ConfigError {
     BadPort { value: String, line: usize },
     #[error("the config is too large")]
     TooLarge,
+    #[error("line {line}: the line is too long for OpenVPN")]
+    LineTooLong { line: usize },
+    #[error("the config isn't plain text")]
+    NotText,
     #[error("line {line}: `{directive}` can't be changed in extra options")]
     NotInExtra { directive: String, line: usize },
     #[error("line {line}: extra options can't contain <{tag}> blocks")]
@@ -190,13 +204,30 @@ impl fmt::Debug for Item<'_> {
     }
 }
 
+/// OpenVPN skips a byte order mark at the start of a config.
+fn without_bom(text: &str) -> String {
+    text.replace('\u{feff}', "")
+}
+
+fn check_length(raw: &str, line: usize) -> Result<(), ConfigError> {
+    if raw.trim_end().len() > MAX_LINE_BYTES {
+        return Err(ConfigError::LineTooLong { line });
+    }
+    Ok(())
+}
+
 fn split_items(text: &str) -> Result<Vec<Item<'_>>, ConfigError> {
+    // To OpenVPN a line ends at a NUL, but the next one starts elsewhere.
+    if text.contains('\0') {
+        return Err(ConfigError::NotText);
+    }
     let mut items = Vec::new();
     let mut lines = text.lines().enumerate().peekable();
     while let Some((idx, raw)) = lines.next() {
         let line = idx + 1;
         let trimmed = raw.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
+            check_length(raw, line)?;
             items.push(Item::Other(raw));
             continue;
         }
@@ -209,10 +240,19 @@ fn split_items(text: &str) -> Result<Vec<Item<'_>>, ConfigError> {
             let close = format!("</{tag}>");
             let mut body = Vec::new();
             let mut closed = false;
-            for (_, inner) in lines.by_ref() {
+            for (inner_idx, inner) in lines.by_ref() {
                 if inner.trim().eq_ignore_ascii_case(&close) {
                     closed = true;
                     break;
+                }
+                // OpenVPN ends the block here whatever follows the tag, and
+                // reads on after it.
+                if inner.to_ascii_lowercase().contains(&close) {
+                    let line = inner_idx + 1;
+                    return Err(ConfigError::UnexpectedClose { tag, line });
+                }
+                if tag == "connection" {
+                    check_length(inner, inner_idx + 1)?;
                 }
                 body.push(inner);
             }
@@ -222,64 +262,77 @@ fn split_items(text: &str) -> Result<Vec<Item<'_>>, ConfigError> {
             items.push(Item::Block { line, tag, body });
             continue;
         }
+        check_length(raw, line)?;
         let words = tokenize(trimmed).ok_or(ConfigError::UnterminatedQuote { line })?;
+        // `"<ca>"` or `<ca> # comment`: a block to OpenVPN.
+        if let Some(tag) = directive_name(&words).strip_prefix('<') {
+            let tag = tag.trim_end_matches('>').to_string();
+            return Err(ConfigError::UnknownBlock { tag, line });
+        }
         items.push(Item::Directive { line, raw, words });
     }
     Ok(items)
 }
 
-/// Split a config line into words, honoring OpenVPN's quoting rules closely
-/// enough for parsing: double quotes with backslash escapes, single quotes
-/// literal, and a trailing `#`/`;` comment.
+/// Split a config line into words the way OpenVPN does: a quote only counts
+/// at the start of a word and the closing one ends the word, backslashes
+/// escape except in single quotes, and `#` or `;` between words starts a
+/// comment.
 fn tokenize(line: &str) -> Option<Vec<String>> {
+    // C's `isspace`; to OpenVPN, other Unicode spaces are part of a word.
+    let space = |c: char| c.is_ascii_whitespace() || c == '\x0b';
     let mut words = Vec::new();
-    let mut cur = String::new();
-    let mut in_word = false;
-    let mut chars = line.chars().peekable();
-    while let Some(c) = chars.next() {
-        match c {
-            '"' => {
-                in_word = true;
-                loop {
-                    match chars.next()? {
-                        '"' => break,
-                        '\\' => cur.push(chars.next()?),
-                        other => cur.push(other),
+    let mut chars = line.chars();
+    while let Some(first) = chars.next() {
+        let mut word = String::new();
+        match first {
+            c if space(c) => continue,
+            '#' | ';' => break,
+            '"' => loop {
+                match chars.next()? {
+                    '"' => break,
+                    '\\' => word.push(chars.next()?),
+                    c => word.push(c),
+                }
+            },
+            '\'' => loop {
+                match chars.next()? {
+                    '\'' => break,
+                    c => word.push(c),
+                }
+            },
+            first => {
+                let mut next = Some(first);
+                while let Some(c) = next.filter(|c| !space(*c)) {
+                    match c {
+                        '\\' => word.extend(chars.next()),
+                        c => word.push(c),
                     }
+                    next = chars.next();
                 }
-            }
-            '\'' => {
-                in_word = true;
-                loop {
-                    match chars.next()? {
-                        '\'' => break,
-                        other => cur.push(other),
-                    }
-                }
-            }
-            '\\' => {
-                in_word = true;
-                if let Some(n) = chars.next() {
-                    cur.push(n);
-                }
-            }
-            '#' | ';' if !in_word => break,
-            c if c.is_whitespace() => {
-                if in_word {
-                    words.push(std::mem::take(&mut cur));
-                    in_word = false;
-                }
-            }
-            c => {
-                in_word = true;
-                cur.push(c);
             }
         }
-    }
-    if in_word {
-        words.push(cur);
+        words.push(word);
     }
     Some(words)
+}
+
+/// The lower-cased name of the directive on a line.
+fn directive_name(words: &[String]) -> String {
+    words
+        .first()
+        .map(|w| w.trim_start_matches("--").to_ascii_lowercase())
+        .unwrap_or_default()
+}
+
+/// To OpenVPN, `setenv opt <directive> ...` is that directive (one it may
+/// not know).
+fn without_setenv_opt(words: &[String]) -> &[String] {
+    if words.len() > 2 && words[1] == "opt" && directive_name(words) == "setenv" {
+        &words[2..]
+    } else {
+        words
+    }
 }
 
 fn normalize_proto(p: &str) -> Option<&'static str> {
@@ -301,12 +354,19 @@ fn parse_port(value: &str, line: usize) -> Result<u16, ConfigError> {
 }
 
 /// Checks every directive gets, wherever it appears. Returns the
-/// lower-cased directive name.
+/// lower-cased directive name. `words` start with the directive itself, see
+/// [`without_setenv_opt`].
 fn check_safe(words: &[String], line: usize) -> Result<String, ConfigError> {
-    let name = words[0].trim_start_matches("--").to_ascii_lowercase();
-    if FORBIDDEN.contains(&name.as_str())
-        || (cfg!(windows) && FORBIDDEN_ON_WINDOWS.contains(&name.as_str()))
+    let name = directive_name(words);
+    // An inline block in a `<connection>` block.
+    if let Some(tag) = name.strip_prefix('<')
+        && !tag.starts_with('/')
+        && !INLINE_BLOCKS.contains(&tag.trim_end_matches('>'))
     {
+        let tag = tag.trim_end_matches('>').to_string();
+        return Err(ConfigError::UnknownBlock { tag, line });
+    }
+    if FORBIDDEN.contains(&name.as_str()) {
         return Err(ConfigError::Forbidden {
             directive: name,
             line,
@@ -335,7 +395,8 @@ pub fn sanitize(text: &str) -> Result<ParsedConfig, ConfigError> {
     if text.len() > MAX_CONFIG_BYTES {
         return Err(ConfigError::TooLarge);
     }
-    let items = split_items(text)?;
+    let text = without_bom(text);
+    let items = split_items(&text)?;
 
     let mut default_proto = "udp".to_string();
     let mut default_port: u16 = 1194;
@@ -350,6 +411,7 @@ pub fn sanitize(text: &str) -> Result<ParsedConfig, ConfigError> {
 
     let mut check =
         |words: &[String], line: usize, out: &mut String, raw: &str| -> Result<(), ConfigError> {
+            let words = without_setenv_opt(words);
             let name = check_safe(words, line)?;
             match name.as_str() {
                 "remote" => {
@@ -500,8 +562,9 @@ pub fn sanitize_extra(text: &str) -> Result<String, ConfigError> {
     if text.len() > MAX_EXTRA_BYTES {
         return Err(ConfigError::TooLarge);
     }
+    let text = without_bom(text);
     let mut out = String::new();
-    for item in split_items(text)? {
+    for item in split_items(&text)? {
         match item {
             Item::Other(raw) => {
                 if !raw.trim().is_empty() {
@@ -511,7 +574,7 @@ pub fn sanitize_extra(text: &str) -> Result<String, ConfigError> {
             }
             Item::Block { line, tag, .. } => return Err(ConfigError::BlockInExtra { tag, line }),
             Item::Directive { line, raw, words } => {
-                let name = check_safe(&words, line)?;
+                let name = check_safe(without_setenv_opt(&words), line)?;
                 if NOT_IN_EXTRA.contains(&name.as_str()) {
                     return Err(ConfigError::NotInExtra {
                         directive: name,
@@ -834,6 +897,137 @@ mod tests {
                 "{d}"
             );
         }
+    }
+
+    #[test]
+    fn rejects_libraries() {
+        for d in [
+            "engine",
+            "providers",
+            "pkcs11-providers",
+            "show-pkcs11-ids",
+            "plugin",
+        ] {
+            let forbidden = ConfigError::Forbidden {
+                directive: d.into(),
+                line: 3,
+            };
+            for line in [
+                format!("{d} /tmp/evil.so"),
+                format!("--{d} /tmp/evil.so"),
+                format!("setenv opt {d} /tmp/evil.so"),
+                format!("--setenv \"opt\" '{d}' /tmp/evil.so"),
+                format!("\"{d}\"/tmp/evil.so"),
+                format!("'{d}'/tmp/evil.so"),
+            ] {
+                let cfg = format!("client\nremote a.example\n{line}\n");
+                assert_eq!(sanitize(&cfg).unwrap_err(), forbidden, "{line}");
+                let extra = format!("mssfix 1400\nverb 3\n{line}\n");
+                assert_eq!(sanitize_extra(&extra).unwrap_err(), forbidden, "{line}");
+                let cfg = format!("<connection>\nremote a.example\n{line}\n</connection>\n");
+                assert_eq!(
+                    sanitize(&cfg).unwrap_err(),
+                    forbidden,
+                    "{line} in <connection>"
+                );
+            }
+            let cfg = format!("\u{feff}{d} /tmp/evil.so\nremote a.example\n");
+            assert!(
+                matches!(sanitize(&cfg), Err(ConfigError::Forbidden { line: 1, .. })),
+                "{d} after a byte order mark"
+            );
+        }
+        let err = sanitize("remote a.example\npkcs11-providers /usr/lib/x.so\n").unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "line 2: `pkcs11-providers` is not allowed in imported profiles"
+        );
+        // Without a library named, OpenVPN asks the system's p11-kit.
+        assert!(sanitize("client\nremote a.example\npkcs11-id 'x'\n").is_ok());
+    }
+
+    /// Lines OpenVPN would find where we see something harmless.
+    #[test]
+    fn rejects_hidden_lines() {
+        let sneak = |body: &str| sanitize(&format!("client\nremote a.example\n{body}\n"));
+        // It ends a block at the tag, whatever comes after.
+        for end in ["</ca>x", "  </ca> # end", "AAA</ca>"] {
+            assert_eq!(
+                sneak(&format!("<ca>\nAAA\n{end}\nproviders /tmp/x.so\n</ca>")),
+                Err(ConfigError::UnexpectedClose {
+                    tag: "ca".into(),
+                    line: 5
+                }),
+                "{end}"
+            );
+        }
+        // These start a block too.
+        for start in ["<ca> # comment", "\"<ca>\"", "--<ca>", "\"<providers>\""] {
+            assert!(
+                matches!(sneak(start), Err(ConfigError::UnknownBlock { line: 3, .. })),
+                "{start}"
+            );
+        }
+        assert_eq!(
+            sneak(
+                "<connection>\nremote b.example\n<providers>\n/x.so\n</providers>\n</connection>"
+            ),
+            Err(ConfigError::UnknownBlock {
+                tag: "providers".into(),
+                line: 5
+            })
+        );
+        // It goes on in the middle of a long line as if it were a new one.
+        let long = format!("#{}providers /tmp/x.so", " ".repeat(254));
+        assert_eq!(sneak(&long), Err(ConfigError::LineTooLong { line: 3 }));
+        assert_eq!(
+            sneak(&format!(
+                "<connection>\nremote b.example\n{long}\n</connection>"
+            )),
+            Err(ConfigError::LineTooLong { line: 5 })
+        );
+        assert_eq!(sneak("#\0providers"), Err(ConfigError::NotText));
+        // Key material may have long lines.
+        assert!(sneak(&format!("<ca>\n{}\n</ca>", "A".repeat(2000))).is_ok());
+        assert!(sneak(&format!("# {}", "x".repeat(252))).is_ok());
+    }
+
+    #[test]
+    fn allows_blocks_inside_connection_blocks() {
+        let cfg = "client\n<connection>\nremote a.example\n<tls-auth>\nab12\n</tls-auth>\n</connection>\n";
+        assert!(sanitize(cfg).is_ok());
+    }
+
+    #[test]
+    fn splits_words_like_openvpn() {
+        let words = |line: &str| tokenize(line).map(|w| w.join("|"));
+        assert_eq!(words("a  b\tc # d").as_deref(), Some("a|b|c"));
+        assert_eq!(words("a b#c ;d").as_deref(), Some("a|b#c"));
+        assert_eq!(
+            words(r#""a b"c 'd "e'f"#).as_deref(),
+            Some(r#"a b|c|d "e|f"#)
+        );
+        assert_eq!(words(r#"it's a"b c""#).as_deref(), Some(r#"it's|a"b|c""#));
+        assert_eq!(words(r#"a\ b "c\"d" '\'"#).as_deref(), Some(r#"a b|c"d|\"#));
+        assert_eq!(words(r#"a "" b"#).as_deref(), Some("a||b"));
+        assert_eq!(words("a\u{a0}b c").as_deref(), Some("a\u{a0}b|c"));
+        assert_eq!(words("a \"b"), None);
+        assert_eq!(words("a 'b"), None);
+    }
+
+    #[test]
+    fn setenv_opt_is_the_directive() {
+        let p = sanitize("setenv opt remote a.example 443\nsetenv opt block-outside-dns\nsetenv FOO bar\nsetenv opt auth-user-pass /root/x\n").unwrap();
+        assert_eq!(p.primary().port, 443);
+        assert_eq!(p.auth, AuthKind::UserPass);
+        assert!(
+            p.sanitized
+                .ends_with("block-outside-dns\nsetenv FOO bar\nauth-user-pass\n")
+        );
+        assert!(matches!(
+            sanitize_extra("setenv opt dev tap0"),
+            Err(ConfigError::NotInExtra { .. })
+        ));
     }
 
     #[test]
