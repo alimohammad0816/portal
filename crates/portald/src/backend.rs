@@ -2,6 +2,7 @@
 //! its management socket; [`Mock`] simulates one so the GUI can be developed
 //! and tested without root.
 
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::Arc;
@@ -115,6 +116,8 @@ impl SessionHandle {
 
 pub type EventTx = mpsc::UnboundedSender<(u64, Event)>;
 
+/// How long OpenVPN may take to confirm a command.
+const COMMAND_TIMEOUT: Duration = Duration::from_secs(1);
 /// How long OpenVPN gets to act on a management `signal SIGTERM`.
 const STOP_GRACE: Duration = Duration::from_secs(3);
 /// And then on a real SIGTERM, before it's killed.
@@ -581,6 +584,64 @@ async fn remote_addresses(text: &str) -> Vec<std::net::IpAddr> {
     out
 }
 
+/// Commands for OpenVPN, one at a time: on Windows it sometimes misses one
+/// that comes close behind another, and a connection whose `hold release`
+/// is lost waits forever.
+struct Commands {
+    queue: VecDeque<String>,
+    /// The one that OpenVPN hasn't confirmed yet, and how often it was sent.
+    sent: Option<(String, u32)>,
+    one_by_one: bool,
+}
+
+impl Commands {
+    fn new(one_by_one: bool) -> Self {
+        Self {
+            queue: VecDeque::new(),
+            sent: None,
+            one_by_one,
+        }
+    }
+
+    /// The next command to send, if it may be sent already.
+    fn to_send(&mut self) -> Option<String> {
+        if self.sent.is_some() {
+            return None;
+        }
+        let cmd = self.queue.pop_front()?;
+        if self.one_by_one {
+            self.sent = Some((cmd.clone(), 1));
+        }
+        Some(cmd)
+    }
+
+    fn read(&mut self, line: &str) {
+        if line.starts_with("SUCCESS:") || line.starts_with("ERROR:") {
+            self.sent = None;
+        }
+    }
+
+    /// No answer came: what to send to wake OpenVPN up. After some tries it
+    /// goes on with the next command.
+    fn again(&mut self) -> Option<String> {
+        const TRIES: u32 = 5;
+        let (cmd, tries) = self.sent.as_mut()?;
+        *tries += 1;
+        if *tries > TRIES {
+            self.sent = None;
+            return None;
+        }
+        // Sending these twice changes nothing. An answer to a prompt must
+        // not be; asking for the process id at least has it read again.
+        let harmless = ["state on", "bytecount 1", "hold release"];
+        Some(if harmless.contains(&cmd.trim_end()) {
+            cmd.clone()
+        } else {
+            "pid\n".into()
+        })
+    }
+}
+
 /// How a session's conversation ended.
 enum End {
     Over,
@@ -620,9 +681,12 @@ async fn run_management(
     let (rd, mut wr) = stream.into_split();
     let mut lines = BufReader::new(rd).lines();
 
-    for cmd in ["state on", "bytecount 1", "hold release"] {
-        wr.write_all(format!("{cmd}\n").as_bytes()).await?;
+    let mut commands = Commands::new(cfg!(windows));
+    for cmd in ["state on\n", "bytecount 1\n", "hold release\n"] {
+        commands.queue.push_back(cmd.into());
     }
+    let unanswered = tokio::time::sleep(COMMAND_TIMEOUT);
+    tokio::pin!(unanswered);
 
     // OpenVPN reads management commands between its own steps, so a stop
     // can wait behind a blocking one (a DNS lookup takes up to 20 s). Ask
@@ -632,7 +696,22 @@ async fn run_management(
     let deadline = tokio::time::sleep(Duration::from_secs(86_400));
     tokio::pin!(deadline);
     loop {
+        while let Some(cmd) = commands.to_send() {
+            wr.write_all(cmd.as_bytes()).await?;
+            unanswered
+                .as_mut()
+                .reset(tokio::time::Instant::now() + COMMAND_TIMEOUT);
+        }
         tokio::select! {
+            () = &mut unanswered, if commands.sent.is_some() => {
+                debug!("session {seq}: OpenVPN didn't answer a command");
+                if let Some(cmd) = commands.again() {
+                    wr.write_all(cmd.as_bytes()).await?;
+                }
+                unanswered
+                    .as_mut()
+                    .reset(tokio::time::Instant::now() + COMMAND_TIMEOUT);
+            }
             _ = &mut *stop, if !stopping => {
                 stopping = true;
                 wr.write_all(b"signal SIGTERM\n").await?;
@@ -656,14 +735,11 @@ async fn run_management(
                 let _ = child.start_kill();
                 return Ok(End::Over);
             }
-            Some(cmd) = input.recv() => {
-                wr.write_all(cmd.as_bytes()).await?;
-            }
+            Some(cmd) = input.recv() => commands.queue.push_back(cmd),
             line = lines.next_line() => {
                 let Some(line) = line? else { return Ok(End::Over) };
-                for reply in handle_line(&line, creds, seq, events)? {
-                    wr.write_all(reply.as_bytes()).await?;
-                }
+                commands.read(&line);
+                commands.queue.extend(handle_line(&line, creds, seq, events)?);
             }
         }
     }
@@ -1076,6 +1152,32 @@ mod tests {
         assert_eq!(
             ev,
             vec![Event::Log("Peer Connection Initiated, with x".into())]
+        );
+    }
+
+    #[test]
+    fn sends_commands_one_by_one() {
+        let mut c = Commands::new(true);
+        c.queue
+            .extend(["hold release\n", "username \"Auth\" \"x\"\n"].map(String::from));
+        assert_eq!(c.to_send().as_deref(), Some("hold release\n"));
+        assert_eq!(c.to_send(), None, "not confirmed yet");
+        c.read(">STATE:1,WAIT,,,");
+        assert_eq!(c.again().as_deref(), Some("hold release\n"));
+        c.read("SUCCESS: hold release succeeded");
+        assert!(c.to_send().unwrap().starts_with("username"));
+        // A name isn't sent twice, and without an answer it goes on.
+        for _ in 0..4 {
+            assert_eq!(c.again().as_deref(), Some("pid\n"));
+        }
+        assert_eq!(c.again(), None);
+        assert!(c.sent.is_none());
+
+        let mut c = Commands::new(false);
+        c.queue.extend(["a", "b"].map(String::from));
+        assert_eq!(
+            (c.to_send(), c.to_send()),
+            (Some("a".into()), Some("b".into()))
         );
     }
 
