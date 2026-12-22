@@ -44,9 +44,21 @@ function Within($seconds, [scriptblock]$test) {
 }
 # Run the command line; whether it worked. What it said is in $said.
 function Portal {
-  $script:said = (& $cli @args 2>&1 | Out-String).Trim()
-  Trace "portal $args -> $LASTEXITCODE $said"
-  $LASTEXITCODE -eq 0
+  $how = [Diagnostics.ProcessStartInfo]::new($cli)
+  $how.RedirectStandardOutput = $how.RedirectStandardError = $true
+  $args | ForEach-Object { $how.ArgumentList.Add($_) }
+  $p = [Diagnostics.Process]::Start($how)
+  $texts = $p.StandardOutput.ReadToEndAsync(), $p.StandardError.ReadToEndAsync()
+  $code = if ($p.WaitForExit(60000)) { $p.ExitCode } else { $p.Kill($true); 'no answer in a minute' }
+  $script:said = ($texts.Result -join '').Trim()
+  Trace "portal $args -> $code $said"
+  $code -eq 0
+}
+# Run an installer; its exit code.
+function Run($file, $arguments, $seconds = 180) {
+  $p = Start-Process $file $arguments -PassThru
+  $null = $p.Handle
+  if ($p.WaitForExit($seconds * 1000)) { $p.ExitCode } else { $p.Kill($true); "still running after $seconds seconds" }
 }
 function StateIs($state) { (Portal status) -and $said.StartsWith($state) }
 # Fetch a page: 'tunnel' if the VPN's pretend internet answered, 'direct' if
@@ -288,13 +300,18 @@ Check 'opens' {
 Check 'lists the profiles' { Within 15 { (Shows 'Old') -and (Shows 'Not connected') } }
 Check 'its button connects' { (Press 'Connect') -and (Within 20 { StateIs connected }) }
 Check 'shows it' { Within 5 { (Shows 'Connected') -and (Shows '10.8.0.') } }
-$picture = (Ask 'Page.captureScreenshot' @{ format = 'webp'; quality = 35; captureBeyondViewport = $false }).data
-if ($picture) { [IO.File]::WriteAllBytes("$work\app.webp", [Convert]::FromBase64String($picture)) }
+function Picture($name) {
+  $data = (Ask 'Page.captureScreenshot' @{ format = 'webp'; quality = 40 }).data
+  if ($data) { [IO.File]::WriteAllBytes("$work\$name.webp", [Convert]::FromBase64String($data)) }
+}
+Picture main
 Check 'its button disconnects' { (Press 'Disconnect') -and (Within 10 { StateIs disconnected }) }
 Check "offers app rules only where they work ($byApp)" {
   $null = Press 'Settings'
   (Within 5 { Shows 'Sites and IP ranges' }) -and (Shows 'Add app') -eq $byApp
 }
+Start-Sleep 1
+Picture settings
 Check 'finds programs' { (Js "window.__TAURI_INTERNALS__.invoke('list_apps').then(a => a.length)") -gt 0 }
 Check 'knows the network' { [bool](Js "window.__TAURI_INTERNALS__.invoke('current_network').then(n => n?.name)") }
 $run = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
@@ -316,12 +333,12 @@ Check 'can be lifted' { Within 5 { Direct http://1.0.0.1/ } }
 
 Section 'install over, then remove'
 $null = Portal connect Test
-Check 'installs over a running connection' { (Start-Process $Setup '/S' -Wait -PassThru).ExitCode -eq 0 }
+Check 'installs over a running connection' { (Run $Setup '/S') -eq 0 }
 Check 'service answers again' { Within 20 { Portal status } }
 Check 'keeps profiles' { (Portal list) -and $said -match 'Test' }
 Copy-Item "$dir\data\portald.log" "$work\portald.log"
 cmdkey /generic:io.github.alimohammad0816.Portal:test /user:test /pass:test | Out-Null
-Check 'uninstalls' { Start-Process "$dir\uninstall.exe" '/S', '/PURGE' -Wait; Within 60 { -not (Test-Path $dir) }; Trace (Get-ChildItem $dir -Recurse -ErrorAction SilentlyContinue); Trace (Get-Content "$env:TEMP\portal-uninstall.log" -ErrorAction SilentlyContinue); -not (Test-Path $dir) }
+Check 'uninstalls' { Trace (Run "$dir\uninstall.exe" ('/S', '/PURGE')); Within 60 { -not (Test-Path $dir) }; Trace (Get-ChildItem $dir -Recurse -ErrorAction SilentlyContinue); Trace (Get-Content "$env:TEMP\portal-uninstall.log" -ErrorAction SilentlyContinue); -not (Test-Path $dir) }
 Check 'no service is left' { -not (Get-Service portald -ErrorAction SilentlyContinue) }
 Check 'no app is left' { $gui.HasExited -and -not (Get-ItemProperty $run).Portal -and -not (Test-Path "$env:APPDATA\io.github.alimohammad0816.Portal") -and -not (Test-Path "$env:LOCALAPPDATA\io.github.alimohammad0816.Portal") }
 Check 'no passwords are left' { -not (cmdkey /list | Select-String 'alimohammad0816') }

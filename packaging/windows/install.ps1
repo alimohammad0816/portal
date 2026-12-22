@@ -22,7 +22,10 @@
     $have = (Get-FileHash $setup -Algorithm SHA256).Hash
     if (-not (Select-String -Path "$dir\SHA256SUMS" -SimpleMatch "$have  $($file.name)")) { throw 'The download is damaged. Try again.' }
     Write-Host 'Installing'
-    $p = Start-Process $setup '/S' -Verb RunAs -Wait -PassThru
+    # Not -Wait, which also waits for whatever the installer leaves running.
+    $p = Start-Process $setup '/S' -Verb RunAs -PassThru
+    $null = $p.Handle
+    $p.WaitForExit()
     if ($p.ExitCode) { throw "The installer failed (code $($p.ExitCode)). Run $($file.name) from the releases page to see why." }
     Write-Host 'Portal is installed: open it from the Start menu.'
   } finally {

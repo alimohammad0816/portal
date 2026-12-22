@@ -1,6 +1,6 @@
 # Portal
 
-An OpenVPN client for Linux and macOS (Apple Silicon) with the conveniences of commercial VPN apps:
+An OpenVPN client for Linux, macOS (Apple Silicon) and Windows with the conveniences of commercial VPN apps:
 import your own `.ovpn` profiles, switch locations in one click, and use
 split tunneling and a kill switch that apply without reconnecting.
 
@@ -17,7 +17,7 @@ crates/portal-core    shared types, D-Bus contract, .ovpn parser and sanitizer
 crates/portald        privileged daemon: runs OpenVPN, exposes io.github.alimohammad0816.Portal.Daemon1
 crates/portal-cli     `portal` command-line client
 apps/desktop          Tauri 2 + React + shadcn/ui desktop app (src-tauri is the Rust side)
-packaging             systemd unit, D-Bus policy, polkit actions, macOS package
+packaging             systemd unit, D-Bus policy, polkit actions, macOS package, Windows installer
 Casks                 Homebrew cask (this repository is its own tap)
 scripts               dev install script
 ```
@@ -27,8 +27,8 @@ desktop app / portal CLI  ──D-Bus (polkit)──►  portald (root, systemd)
                                                  └─ openvpn  ◄─ management socket
 ```
 
-On macOS the same interface runs over a socket of the daemon's own, see
-[macOS](#macos-1).
+On macOS and Windows the same interface runs over a socket or pipe of the
+daemon's own, see [macOS](#macos-1) and [Windows](#windows-1).
 
 The GUI never runs as root. `portald` drives `openvpn` over its management
 socket (state, traffic counters, credential prompts, logs) and broadcasts
@@ -47,7 +47,8 @@ checks apply to a profile's extra options.
 ## Sign-in
 
 Everything a server or profile can ask for is supported, and each secret
-can be saved in your keyring (the Keychain on macOS):
+can be saved in your keyring (the Keychain on macOS, Credential Manager on
+Windows):
 
 - username and password, with a static one-time code (`static-challenge`);
 - a passphrase for an encrypted private key (asked up front when the key is
@@ -202,6 +203,50 @@ Not available on macOS:
 - **Bridged (`tap`) profiles**.
 - The GNOME quick settings tile; Portal sits in the menu bar instead.
 
+### Windows
+
+Portal runs on 64-bit PCs with an Intel or AMD processor and Windows 11 or
+Windows 10 22H2. In PowerShell:
+
+```powershell
+irm https://raw.githubusercontent.com/alimohammad0816/portal/main/packaging/windows/install.ps1 | iex
+```
+
+Or download `portal-X.Y.Z-x64-setup.exe` from the
+[latest release](https://github.com/alimohammad0816/portal/releases/latest)
+and open it. It isn't signed with a paid certificate, so SmartScreen warns
+about a file downloaded with a browser: choose **More info**, then **Run
+anyway**. The command above doesn't raise that question. If Smart App
+Control is on, Windows 11 refuses unsigned programs altogether, and has no
+exception for a single one.
+
+It contains the app, the `portal` command, the `portald` service, and
+OpenVPN with its two network drivers (signed by Microsoft); nothing else is
+needed, and an OpenVPN you already have is left alone. Open a new terminal
+to use `portal`. Updates install from the app, as on Linux.
+
+Removing: Settings › Apps › Installed apps › Portal. It asks whether to
+remove your profiles and settings too. Without questions:
+
+```powershell
+& "$env:ProgramFiles\Portal\uninstall.exe" /S /PURGE
+```
+
+Leave out `/PURGE` to keep profiles and settings.
+
+Not available on Windows:
+
+- **Split tunneling by app before Windows 11 24H2.** Windows 10 and older
+  versions of 11 have no way to do it without a driver of our own, so the
+  app doesn't offer it there. Domains, IP ranges and countries work
+  everywhere. Where apps can be split, a rule covers that program only, not
+  the ones it starts, and apps from the Microsoft Store can't be picked.
+- `portal bypass`.
+- **Apply** for open connections: as on macOS, rules take effect right away.
+- **Bridged (`tap`) profiles**, and profiles that load an engine, a provider
+  or a PKCS#11 library.
+- The GNOME quick settings tile; Portal sits in the notification area.
+
 ## Releases and updates
 
 `.github/workflows/release.yml` runs on every `v*` tag. It builds the
@@ -220,11 +265,20 @@ connects to an OpenVPN server on the same machine, and checks DNS, the kill
 switch, split tunneling, recovery after a crash, and that disconnecting and
 uninstalling leave nothing behind.
 
+The Windows installer is built by `.github/workflows/windows.yml`, around
+the OpenVPN project's own pinned builds. `packaging/ci/windows-test.ps1`
+then installs it on Windows Server 2025, which has Windows 11 24H2's network
+features, and Windows Server 2022, which has Windows 10's. It connects to an
+OpenVPN server in WSL and checks the same things as on macOS, and the app's
+window. If that fails, the other systems' packages are still published,
+without the Windows installer.
+
 Each package records its format in `/usr/lib/portal/package-format`. The
 app checks the latest release every few hours (it can be turned off under
 Settings › General), shows an **Update** button, downloads the package for
 its own format and architecture as the user, and passes it to `portald`.
-The service installs it with apt, dnf, zypper, pacman or `installer`, only when it is
+The service installs it with apt, dnf, zypper, pacman or `installer` (or
+runs it, on Windows), only when it is
 signed with the release key in `packaging/update-key.pub`, is named
 `portal`, and is newer than what's installed. The install runs in its own
 systemd unit (or session, on macOS), so it survives the service restarting itself.
@@ -379,6 +433,37 @@ To see what is in force:
 sudo pfctl -a com.apple/000.portal -s rules
 ```
 
+## Windows
+
+The daemon, its interface and the settings are the same here too; the
+Windows parts are in `crates/portald/src/windows`, `wfp.rs` and `nrpt.rs`:
+
+- **Service**: `portald` runs as the system and listens on a named pipe.
+  Administrators and whoever is signed in at the screen or over Remote
+  Desktop may control the VPN; other accounts only see its status. Its
+  settings and log are in `C:\Program Files\Portal\data`, which only
+  administrators can open.
+- **Adapters**: `Portal`, for OpenVPN's data channel offload, and `Portal
+  TAP`, for profiles and servers that can't use it. OpenVPN runs in a job
+  that ends with the service, and routes it left behind are removed.
+- **Firewall**: a sublayer of the Windows Filtering Platform with the same
+  rules as on Linux. It belongs to the service, so nothing stays if that
+  ends, except in Always on mode.
+- **DNS**: one rule in the Name Resolution Policy Table that sends every
+  name to the tunnel's servers (or the listed names, in Only listed mode).
+  While split tunneling or blocking runs, programs that ask a DNS server of
+  their own choosing are refused, where Linux redirects them.
+- **Split tunneling**: routes with metric 5470 through the physical gateway
+  (into the tunnel in Only listed mode), and filters that refuse excluded
+  destinations on the tunnel while such a route is missing. Apps use the
+  connection policies that Windows 11 24H2 added.
+
+To see what is in force:
+
+```powershell
+Get-NetRoute | Where-Object RouteMetric -eq 5470; Get-DnsClientNrptRule; netsh wfp show filters file=portal.xml
+```
+
 ## Blocking
 
 Block ads, trackers and other categories for every app on the computer
@@ -414,7 +499,8 @@ protection on.
 ## Everyday conveniences
 
 - **Saved passwords** live in your keyring (GNOME Keyring, KWallet, ...)
-  through the Secret Service API, or in the macOS Keychain. The app hands them straight to the
+  through the Secret Service API, or in the macOS Keychain or the Windows
+  Credential Manager. The app hands them straight to the
   service; they never reach the web view. A password the server rejects is
   forgotten, so the next attempt asks again.
 - **Start at login, connect on start, connect on untrusted networks.**
