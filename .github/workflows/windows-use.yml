@@ -10,13 +10,14 @@ permissions:
 
 jobs:
   use:
-    name: Use on ${{ matrix.os }}
+    name: Until ${{ matrix.until }} on ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
+    timeout-minutes: 12
     strategy:
       fail-fast: false
       matrix:
         os: [windows-2025, windows-2022]
+        until: ["install", "full tunnel", "service crash", "kill switch", "split: everything but the listed"]
     steps:
       - uses: actions/checkout@v5
 
@@ -30,9 +31,11 @@ jobs:
       - name: Install, connect, split, disconnect, remove
         shell: bash
         # By way of a file: what a test starts could hold on to a pipe.
+        env:
+          LIMIT: "6"
         run: |
           code=0
-          pwsh -File packaging/ci/windows-test.ps1 out/portal-*-x64-setup.exe > use.log 2>&1 || code=$?
+          pwsh -File packaging/ci/windows-test.ps1 out/portal-*-x64-setup.exe -Until '${{ matrix.until }}' > use.log 2>&1 || code=$?
           packaging/ci/annotate.sh "Use on ${{ matrix.os }}" sh -c "cat use.log; exit $code"
 
       - name: How far it got

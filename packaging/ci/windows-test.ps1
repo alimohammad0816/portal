@@ -4,7 +4,9 @@
 # needs administrator rights, so it's for CI runners.
 #
 #   packaging/ci/windows-test.ps1 portal-x.y.z-x64-setup.exe
-param([Parameter(Mandatory)][string]$Setup, [switch]$Really)
+#
+# To find where something goes wrong, -Until stops before that section.
+param([Parameter(Mandatory)][string]$Setup, [string]$Until, [switch]$Really)
 $ProgressPreference = 'SilentlyContinue'
 $PSNativeCommandUseErrorActionPreference = $false
 $Setup = (Resolve-Path $Setup).Path
@@ -16,10 +18,10 @@ New-Item -ItemType Directory -Force $work | Out-Null
 # A test that got stuck could leave the PC without internet, and GitHub
 # without an answer. So another PowerShell does the work, for so long.
 if (-not $Really) {
-  $p = Start-Process pwsh "-NoProfile -File `"$PSCommandPath`" `"$Setup`" -Really" -PassThru -WindowStyle Hidden `
+  $p = Start-Process pwsh "-NoProfile -File `"$PSCommandPath`" `"$Setup`" -Until `"$Until`" -Really" -PassThru -WindowStyle Hidden `
     -RedirectStandardOutput "$work\out.txt" -RedirectStandardError "$work\err.txt"
   $null = $p.Handle
-  $code = if ($p.WaitForExit(9 * 60000)) { $p.ExitCode } else {
+  $code = if ($p.WaitForExit(($env:LIMIT ?? 9) * 60000)) { $p.ExitCode } else {
     $state = & {
       '--- stuck; the state at that point'
       Get-Process portal, portald, openvpn, tapctl, pnputil, curl, wsl, portal-desktop, *setup* -ErrorAction SilentlyContinue | ForEach-Object { "$($_.Id) $($_.Name) since $($_.StartTime.ToString('T')) $($_.CommandLine)" }
@@ -58,7 +60,10 @@ function Check($name, [scriptblock]$test) {
     $script:trace | Select-Object -Last 4 | ForEach-Object { "      $_" }
   }
 }
-function Section($name) { "--- {0} [{1:n0}s]" -f $name, ((Get-Date) - $start).TotalSeconds }
+function Section($name) {
+  if ($name -eq $Until) { "stopped here, before: $name"; "$passed passed"; $failed | ForEach-Object { "failed: $_" }; exit [int][bool]$failed }
+  "--- {0} [{1:n0}s]" -f $name, ((Get-Date) - $start).TotalSeconds
+}
 function Trace($line) { $script:trace += "$line" }
 # Try again until it holds or the seconds are over.
 function Within($seconds, [scriptblock]$test) {

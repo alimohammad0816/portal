@@ -447,8 +447,9 @@ Windows parts are in `crates/portald/src/windows`, `wfp.rs` and `nrpt.rs`:
   TAP`, for profiles and servers that can't use it. OpenVPN runs in a job
   that ends with the service, and routes it left behind are removed.
 - **Firewall**: a sublayer of the Windows Filtering Platform with the same
-  rules as on Linux. It belongs to the service, so nothing stays if that
-  ends, except in Always on mode.
+  rules as on Linux. If the service crashes, the rules stay until it is
+  back, a second later; those of Always on mode also survive a restart of
+  the PC.
 - **DNS**: one rule in the Name Resolution Policy Table that sends every
   name to the tunnel's servers (or the listed names, in Only listed mode).
   While split tunneling or blocking runs, programs that ask a DNS server of
