@@ -116,8 +116,10 @@ impl SessionHandle {
 
 pub type EventTx = mpsc::UnboundedSender<(u64, Event)>;
 
-/// How long OpenVPN may take to confirm a command.
-const COMMAND_TIMEOUT: Duration = Duration::from_secs(1);
+/// OpenVPN confirms a command at once, unless it missed it or is busy.
+const COMMAND_TIMEOUT: Duration = Duration::from_millis(200);
+/// How often it's reminded, before the next command goes out regardless.
+const COMMAND_TRIES: u32 = 25;
 /// How long OpenVPN gets to act on a management `signal SIGTERM`.
 const STOP_GRACE: Duration = Duration::from_secs(3);
 /// And then on a real SIGTERM, before it's killed.
@@ -406,7 +408,7 @@ impl Backend for OpenVpn {
                     _ = &mut stop_rx => return finish(&events, done_tx),
                 };
                 crate::windows::remember_servers(&runtime_dir, &remotes);
-                crate::windows::ready_adapters();
+                crate::windows::ready_adapter();
                 let _ = events.send((seq, Event::Remotes(remotes)));
                 portal_core::ovpn::strip_windows(&text)
             };
@@ -624,10 +626,9 @@ impl Commands {
     /// No answer came: what to send to wake OpenVPN up. After some tries it
     /// goes on with the next command.
     fn again(&mut self) -> Option<String> {
-        const TRIES: u32 = 5;
         let (cmd, tries) = self.sent.as_mut()?;
         *tries += 1;
-        if *tries > TRIES {
+        if *tries > COMMAND_TRIES {
             self.sent = None;
             return None;
         }
@@ -1167,7 +1168,7 @@ mod tests {
         c.read("SUCCESS: hold release succeeded");
         assert!(c.next_ready().unwrap().starts_with("username"));
         // A name isn't sent twice, and without an answer it goes on.
-        for _ in 0..4 {
+        for _ in 1..COMMAND_TRIES {
             assert_eq!(c.again().as_deref(), Some("pid\n"));
         }
         assert_eq!(c.again(), None);

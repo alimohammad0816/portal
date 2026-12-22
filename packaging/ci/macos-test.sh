@@ -147,7 +147,9 @@ check "traffic goes into the tunnel" via 1.0.0.1 utun147
 check "DNS is the tunnel's" within 10 sh -c 'scutil --dns | grep -A12 "^resolver" | grep -q "nameserver\[0\] : 1.1.1.1"'
 check "names resolve" within 10 resolves example.com
 check "the internet works through the tunnel" fetch https://example.com/
-check "nothing of it leaves directly" unseen_on 1.0.0.1 "$nic" not fetch --interface "$nic" https://1.0.0.1/
+# Not 1.0.0.1: the system asks that for names on its own, through the tunnel,
+# and the test's server passes it on from here.
+check "nothing of it leaves directly" unseen_on 149.112.112.112 "$nic" not fetch --interface "$nic" https://149.112.112.112/
 check "a socket bound to the network is refused" not fetch --interface "$nic" https://1.0.0.1/
 check "status shows the tunnel address" sh -c 'portal status | grep -q "ip 10.8.0."'
 
