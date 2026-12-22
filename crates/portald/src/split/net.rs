@@ -113,6 +113,10 @@ pub fn table_script(spec: &TableSpec) -> String {
     let mut route = vec![
         // Sockets that chose a side themselves (our DNS proxy) keep it.
         "meta mark != 0 return".to_string(),
+        // Stays on this machine, also when it's for one of our own addresses:
+        // the resets and errors that refuse split IPv6 traffic are, and
+        // carry its connection mark.
+        "oifname \"lo\" return".into(),
         "ip daddr 127.0.0.0/8 return".into(),
         "ip6 daddr ::1 return".into(),
     ];
@@ -960,7 +964,7 @@ pub mod tests {
     fn netns_split_ipv6_never_uses_the_tunnel() {
         fake_network(true);
         // What OpenVPN sets up for `redirect-gateway ipv6`.
-        sh("ip -6 addr add fd00:8::6/64 dev portal0 nodad
+        sh("ip -6 addr add 2001:db8:8::6/64 dev portal0 nodad
             ip -6 route add 2000::/3 dev portal0 metric 200");
         let listed = TableSpec {
             static_v6: vec!["2606:4700::/32".into()],
