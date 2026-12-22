@@ -1,9 +1,10 @@
 name: macOS
 
 # Checks the macOS code on Apple Silicon, builds the .pkg, and uses it for
-# real on the oldest supported macOS (packaging/ci/macos-test.sh). Called by the
-# CI and Release workflows. GitHub often has few Macs free and gives up on a
-# job after 15 minutes in the queue, so all of it runs on one.
+# real on the oldest supported macOS (packaging/ci/macos-test.sh). Called by
+# the CI workflow; releases publish the package of their commit's CI run.
+# GitHub often has few Macs free and gives up on a job after 15 minutes in
+# the queue, so all of it runs on one.
 
 on:
   workflow_call:

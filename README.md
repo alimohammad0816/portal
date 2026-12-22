@@ -263,7 +263,13 @@ Silicon runner, with OpenVPN and its libraries built from their pinned
 sources. `packaging/ci/macos-test.sh` then installs it on macOS 26,
 connects to an OpenVPN server on the same machine, and checks DNS, the kill
 switch, split tunneling, recovery after a crash, and that disconnecting and
-uninstalling leave nothing behind.
+uninstalling leave nothing behind. CI does this for every push to `main`, and
+a release waits for the run of its commit and publishes that package.
+
+If GitHub had no Mac free, CI fails with "not acquired by Runner": re-run its
+failed jobs, then those of the release. To publish an existing tag with the
+current workflow, choose **Run workflow** on the Release workflow and enter
+the tag.
 
 The Windows installer is built by `.github/workflows/windows.yml`, around
 the OpenVPN project's own pinned builds. `packaging/ci/windows-test.ps1`

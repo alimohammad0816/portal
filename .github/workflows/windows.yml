@@ -3,7 +3,8 @@ name: Windows
 # Checks the Windows code, builds the installer, and uses it for real
 # (packaging/ci/windows-test.ps1) on the two systems GitHub has: one with
 # Windows 11 24H2's network features, and one from before Windows 11, which
-# stands in for Windows 10. Called by the CI and Release workflows.
+# stands in for Windows 10. Called by the CI workflow; releases publish the
+# installer of their commit's CI run.
 
 on:
   workflow_call:
