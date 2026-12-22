@@ -93,8 +93,9 @@ pub fn install() -> Result<()> {
 /// the end. Profiles and settings stay unless `purge` is given.
 pub fn uninstall(purge: bool) -> Result<()> {
     let mut failed = Vec::new();
+    let start = Instant::now();
     let mut step = |what: &str, r: Result<()>| match r {
-        Ok(()) => println!("{what}: done"),
+        Ok(()) => println!("{what}: done ({:.1}s)", start.elapsed().as_secs_f32()),
         Err(e) => failed.push(format!("{what}: {e:#}")),
     };
     step("Service", unregister());

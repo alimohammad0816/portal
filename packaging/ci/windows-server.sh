@@ -2,11 +2,10 @@
 # Set up the test's VPN server in a fresh Alpine under WSL. OpenVPN 2.7 hands
 # the tunnel's packets to fakenet.py, which plays the internet, so this needs
 # no tunnel device (WSL 1 has none).
-#   windows-server.sh ADDRESS REDIRECT_FLAGS OUTPUT_FOLDER
+#   windows-server.sh ADDRESS OUTPUT_FOLDER
 set -e
 address=${1:-$(ip -4 -o addr show eth0 | awk '{ sub("/.*", "", $4); print $4 }')}
-flags=$2
-out=$3
+out=$2
 here=$(dirname "$0")
 printf 'https://dl-cdn.alpinelinux.org/alpine/edge/%s\n' main community >/etc/apk/repositories
 apk add -q --no-progress --upgrade openvpn openssl python3 apk-tools musl
@@ -31,7 +30,8 @@ port 11940
 topology subnet
 server 10.8.0.0 255.255.255.0
 server-ipv6 fd00:8::/64
-push "redirect-gateway def1 ipv6 $flags"
+# "local": the server is on the client's own network.
+push "redirect-gateway def1 ipv6 local"
 push "dhcp-option DNS 10.8.0.1"
 keepalive 2 8
 data-ciphers AES-256-GCM:AES-256-CBC

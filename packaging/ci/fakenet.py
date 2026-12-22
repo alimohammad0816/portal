@@ -14,7 +14,8 @@ import socket
 import struct
 import zlib
 
-tun = socket.socket(fileno=int(os.environ["TUNTAP_SOCKET_FD"]))
+# WSL 1 can't tell Python what kind of socket it is.
+tun = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM, 0, int(os.environ["TUNTAP_SOCKET_FD"]))
 seen = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "seen.log"), "w")
 known = set()
 

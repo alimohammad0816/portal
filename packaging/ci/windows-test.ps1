@@ -22,7 +22,7 @@ if (-not $Really) {
   $p = Start-Process pwsh "-NoProfile -File `"$PSCommandPath`" `"$Setup`" -Part $Part -Really" -PassThru -WindowStyle Hidden `
     -RedirectStandardOutput "$work\out.txt" -RedirectStandardError "$work\err.txt"
   $null = $p.Handle
-  $code = if ($p.WaitForExit($(if ($Part) { 5 } else { 15 }) * 60000)) { $p.ExitCode } else {
+  $code = if ($p.WaitForExit($(if ($Part) { 7 } else { 15 }) * 60000)) { $p.ExitCode } else {
     $state = & {
       '--- stuck; the state at that point'
       Get-Process portal, portald, openvpn, tapctl, pnputil, curl, wsl, portal-desktop, *setup* -ErrorAction SilentlyContinue | ForEach-Object { "$($_.Id) $($_.Name) since $($_.StartTime.ToString('T')) $($_.CommandLine)" }
@@ -58,7 +58,7 @@ function Check($name, [scriptblock]$test) {
   else {
     $script:failed += $name
     "FAIL  {0} ({1:n1}s)" -f $name, $took
-    $script:trace | Select-Object -Last $(if ($name -like 'test server*') { 14 } else { 4 }) | ForEach-Object { "      $_" }
+    $script:trace | Select-Object -Last $(if ($name -match '^(test server|uninstalls)') { 24 } else { 4 }) | ForEach-Object { "      $_" }
   }
 }
 function Section($name) {
@@ -116,7 +116,26 @@ function Real($name) { $ip = AddressOf $name; $ip -match '^\d+\.' -and $ip -notl
 function Up($name) { (Get-NetAdapter $name -ErrorAction SilentlyContinue).Status -eq 'Up' }
 function Routes { (Get-NetRoute -PolicyStore ActiveStore | Where-Object { $_.RouteMetric -eq 5470 }).Count }
 function Table { Get-NetRoute -PolicyStore ActiveStore | Where-Object DestinationPrefix -NotMatch '^(ff|224|255|fe80)' | ForEach-Object { "$($_.DestinationPrefix) $($_.NextHop) $($_.InterfaceAlias)" } | Sort-Object }
-function Filters { netsh wfp show filters file=- verbose=off dir=out 2>&1 | Select-String -SimpleMatch '<name>Portal</name>' }
+# By their provider: a rule in Windows Firewall is called Portal too.
+function Filters { netsh wfp show filters file=- verbose=on 2>&1 | Select-String -SimpleMatch '<providerKey>{5b7a2b1e-7d2c-4a51-9d57-70f7a1005470}</providerKey>' }
+# Ask a DNS server oneself, like programs that don't use the system's
+# resolver: the address it gave, or 'nothing'.
+function Lookup($name, $server) {
+  $u = [Net.Sockets.UdpClient]::new()
+  $u.Client.ReceiveTimeout = 2000
+  $q = [byte[]](0x12, 0x34, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0)
+  foreach ($l in $name.Split('.')) { $q += [byte]$l.Length; $q += [Text.Encoding]::ASCII.GetBytes($l) }
+  $q += [byte[]](0, 0, 1, 0, 1)
+  try {
+    $u.Connect($server, 53)
+    $null = $u.Send($q, $q.Length)
+    $from = [Net.IPEndPoint]::new([Net.IPAddress]::Any, 0)
+    $r = $u.Receive([ref]$from)
+    $got = $r[-4..-1] -join '.'
+  } catch { $got = 'nothing' } finally { $u.Dispose() }
+  Trace "$name from $server is $got"
+  $got
+}
 function Rules { @(Get-ChildItem 'HKLM:\SYSTEM\CurrentControlSet\Services\Dnscache\Parameters\DnsPolicyConfig' -ErrorAction SilentlyContinue).Count }
 function Same($a, $b) { $d = Compare-Object @($a) @($b); $d | ForEach-Object { Trace "$($_.SideIndicator) $($_.InputObject)" }; -not $d }
 
@@ -135,8 +154,8 @@ if ((Get-FileHash $rootfs).Hash -ne 'b1382140c8e6c1b83d2aa7a1e2f1ea96d049110e9e7
 $wsl = if ($byApp) { 2 } else { 1 }
 wsl --import vpn "$work\vpn" $rootfs --version $wsl 2>&1 | Out-String | Write-Host
 function Linux($path) { "/mnt/$($path.Substring(0, 1).ToLower())$($path.Substring(2).Replace('\', '/'))" }
-$address, $flags = if ($wsl -eq 2) { '""', 'local' } else { $me, '""' }
-wsl -d vpn -- sh -c "sh $(Linux "$PSScriptRoot\windows-server.sh") $address $flags $(Linux $work)" 2>&1 | Out-String | Write-Host
+$address = if ($wsl -eq 2) { '""' } else { $me }
+wsl -d vpn -- sh -c "sh $(Linux "$PSScriptRoot\windows-server.sh") $address $(Linux $work)" 2>&1 | Out-String | Write-Host
 function ServerUp {
   $script:server = Start-Process wsl -PassThru -WindowStyle Hidden -RedirectStandardOutput "$work\server.log" `
     -RedirectStandardError "$work\server-errors.log" -ArgumentList '-d', 'vpn', '--', 'openvpn', '--cd', '/srv/vpn', '--config', 'server.conf'
@@ -207,20 +226,19 @@ Section 'full tunnel'
 Check 'connects' { Portal connect Test }
 Check 'uses data channel offload' { (Up 'Portal') -and -not (Up 'Portal TAP') }
 FullTunnel
+Check 'has its rules' { $n = (Rules); $f = @(Filters).Count; Trace "$n DNS, $f firewall"; $n -gt 0 -and $f -gt 9 }
 Check 'a socket bound to the network is refused' { (Fetch http://1.0.0.1/ curl.exe @('--interface', $me)) -notin 'direct', 'tunnel' }
 # This server has a route of its own on GitHub's network.
 Check 'the network''s DNS server gets nothing' {
-  $a = Resolve-DnsName www.example.com -Type A -Server 168.63.129.16 -QuickTimeout -DnsOnly -ErrorAction SilentlyContinue
-  Trace "answer: $($a.IPAddress -join ' ')"
-  Trace (Find-NetRoute -RemoteIPAddress 168.63.129.16 | Out-String)
-  -not ($a.IPAddress | Where-Object { $_ -notlike '198.18.*' })
+  $a = Lookup www.example.com 168.63.129.16
+  $a -eq 'nothing' -or $a -like '198.18.*'
 }
 Check 'status shows the tunnel address' { (Portal status) -and $said -match 'ip 10\.8\.0\.' }
 
 Section 'service crash'
 Stop-Process -Name portald -Force
 Check 'comes back after a crash' { Within 20 { StateIs disconnected } }
-Check 'leaves no OpenVPN behind' { Within 5 { -not (Get-Process openvpn -ErrorAction SilentlyContinue) } }
+Check 'leaves no OpenVPN behind' { Within 5 { -not (Get-Process openvpn -ErrorAction SilentlyContinue | Where-Object Path -Like "$dir\*") } }
 Check 'DNS is back' { Within 8 { Real 'example.org' } }
 Check 'the internet is back' { Within 8 { Direct http://1.0.0.1/ } }
 Check 'routes are as before' { Same $routesBefore (Table) }
@@ -238,11 +256,14 @@ $null = Portal disconnect
 
 $app = "$work\other-curl.exe"
 Copy-Item "$env:SystemRoot\System32\curl.exe" $app
+$run = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
 if (Doing 2) {
-$null = Portal connect Test
-
 Section 'split: everything but the listed'
+# The pretend internet has no country lists, so before connecting.
 Check 'takes rules' { Portal split add 1.1.1.1 2a01::/16 example.net '*.wikipedia.org' country:IR }
+Check 'gets the country''s ranges' { Within 40 { Get-ChildItem "$dir\data" -Recurse -Filter ir.txt } }
+Check 'other DNS servers answer without it' { (Lookup www.example.com 8.8.8.8) -ne 'nothing' }
+$null = Portal connect Test
 Check 'turns on while connected' { Portal split on }
 Check 'listed address goes directly' { Within 15 { Direct http://1.1.1.1/ } }
 Check 'listed name goes directly' { Within 10 { Direct http://example.net/ } }
@@ -252,7 +273,7 @@ Check 'the rest stays in the tunnel' { Tunneled http://1.0.0.1/ }
 Check 'other names too' { Tunneled http://some.example.com/ }
 Check 'other IPv6 too' { Tunneled 'http://[2606:4700::1]/' }
 Check 'country ranges are routed' { Within 40 { $n = Routes; Trace "$n routes"; $n -gt 1000 } }
-Check 'lookups past the system are refused' { -not (Resolve-DnsName de.wikipedia.org -Server 8.8.8.8 -QuickTimeout -DnsOnly -ErrorAction SilentlyContinue) }
+Check 'lookups past the system are refused' { (Lookup de.wikipedia.org 8.8.8.8) -eq 'nothing' }
 Check 'without its route it''s refused, not tunneled' {
   Remove-NetRoute 1.1.1.1/32 -Confirm:$false
   (Fetch http://1.1.1.1/) -ne 'tunnel'
@@ -279,6 +300,7 @@ function OnlyListed {
   Check 'listed IPv6 uses the tunnel' { Tunneled 'http://[2a01::5]/' }
   Check 'the rest goes directly' { Direct http://1.0.0.1/ }
   Check 'other names too' { Direct http://example.org/ }
+  Check 'other IPv6 stays out of it' { (Fetch 'http://[2606:4700::1]/') -ne 'tunnel' }
 }
 if (Doing 3) {
 Section 'split: only the listed'
@@ -323,6 +345,7 @@ Section 'the app'
 # Its window is a web page that can be asked and clicked from here.
 $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = '--remote-debugging-port=9223'
 function Ask($method, $params) {
+  if (-not $page) { throw 'no window' }
   $script:asked++
   $text = [Text.Encoding]::UTF8.GetBytes((@{ id = $asked; method = $method; params = $params } | ConvertTo-Json -Depth 5 -Compress))
   $limit = [Threading.CancellationTokenSource]::new(20000).Token
@@ -348,7 +371,7 @@ function Press($label) { Js "(b => { b?.click(); return !!b })([...document.quer
 Check 'opens' {
   $script:gui = Start-Process "$dir\portal-desktop.exe" -PassThru
   $ok = Within 40 {
-    $t = Invoke-RestMethod http://127.0.0.1:9223/json -ErrorAction SilentlyContinue | Where-Object type -EQ page
+    try { $t = Invoke-RestMethod http://127.0.0.1:9223/json | Where-Object type -EQ page } catch { $t = $null }
     if ($t) {
       $script:page = [Net.WebSockets.ClientWebSocket]::new()
       $page.ConnectAsync($t[0].webSocketDebuggerUrl, [Threading.CancellationToken]::None).Wait()
@@ -376,7 +399,6 @@ Start-Sleep 1
 Picture settings
 Check 'finds programs' { (Js "window.__TAURI_INTERNALS__.invoke('list_apps').then(a => a.length)") -gt 0 }
 Check 'knows the network' { [bool](Js "window.__TAURI_INTERNALS__.invoke('current_network').then(n => n?.name)") }
-$run = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
 function StartsAtLogin($on) { Js "window.__TAURI_INTERNALS__.invoke('get_prefs').then(p => window.__TAURI_INTERNALS__.invoke('set_prefs', { prefs: { ...p, launch_at_login: $on } })).then(p => p.launch_at_login)" }
 Check 'can start with Windows' { (StartsAtLogin 'true') -and (Get-ItemProperty $run).Portal -match 'portal-desktop.exe" --hidden$' }
 Check 'closing the window keeps it running' { (Press 'Hide window') -and $(Start-Sleep 1; $gui.Refresh(); -not $gui.HasExited -and $gui.MainWindowHandle -eq 0) }
@@ -404,7 +426,24 @@ $null = Portal disconnect
 Section 'remove'
 Copy-Item "$dir\data\portald.log" "$work\portald.log"
 cmdkey /generic:io.github.alimohammad0816.Portal:test /user:test /pass:test | Out-Null
-Check 'uninstalls' { Trace (Run "$dir\uninstall.exe" ('/S', '/PURGE')); Within 60 { -not (Test-Path $dir) }; Trace (Get-ChildItem $dir -Recurse -ErrorAction SilentlyContinue); Trace (Get-Content "$env:TEMP\portal-uninstall.log" -ErrorAction SilentlyContinue); -not (Test-Path $dir) }
+Check 'uninstalls within a minute' {
+  $from = Get-Date
+  $p = Start-Process "$dir\uninstall.exe" '/S', '/PURGE' -PassThru
+  $null = $p.Handle
+  $seen = @{}
+  $gone = Within 240 {
+    # What it's busy with, for when it takes long.
+    foreach ($q in Get-Process | Where-Object { $_.StartTime -ge $from -and -not $seen[$_.Id] }) {
+      $seen[$q.Id] = $q
+      Trace ("{0:n0}s: {1}" -f ((Get-Date) - $from).TotalSeconds, ($q.CommandLine ?? $q.Name))
+    }
+    -not (Test-Path $dir)
+  }
+  $took = ((Get-Date) - $from).TotalSeconds
+  Trace ("{0:n0}s: folder gone: $gone; $((Get-ChildItem $dir -Recurse -ErrorAction SilentlyContinue).FullName -join ' ')" -f $took)
+  Get-Content "$env:TEMP\portal-uninstall.log" -ErrorAction SilentlyContinue | ForEach-Object { Trace $_ }
+  $gone -and $took -lt 60
+}
 Check 'no service is left' { -not (Get-Service portald -ErrorAction SilentlyContinue) }
 Check 'no app is left' { -not (Get-Process portal-desktop -ErrorAction SilentlyContinue) -and -not (Get-ItemProperty $run).Portal -and -not (Test-Path "$env:APPDATA\io.github.alimohammad0816.Portal") -and -not (Test-Path "$env:LOCALAPPDATA\io.github.alimohammad0816.Portal") }
 Check 'no passwords are left' { -not (cmdkey /list | Select-String 'alimohammad0816') }

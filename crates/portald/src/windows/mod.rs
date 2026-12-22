@@ -62,6 +62,15 @@ pub fn remember_servers(dir: &Path, ips: &[std::net::IpAddr]) {
     }
 }
 
+/// Before connecting: have the tunnel's adapters work as soon as it's up.
+pub fn ready_adapters() {
+    for luid in crate::split::net::windows::tunnel_luids() {
+        if let Err(e) = iphlp::trust_addresses(luid) {
+            tracing::warn!("{e:#}");
+        }
+    }
+}
+
 /// Remove what an OpenVPN that was killed leaves: the tunnel's addresses and
 /// routes, and the servers' own routes, which would lead nowhere on another network.
 pub fn remove_routes(dir: &Path) {

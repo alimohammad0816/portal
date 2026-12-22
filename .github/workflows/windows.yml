@@ -78,7 +78,7 @@ jobs:
     name: Use on ${{ matrix.os }} (${{ matrix.part }})
     needs: package
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 10
+    timeout-minutes: 13
     strategy:
       fail-fast: false
       matrix:

@@ -92,6 +92,37 @@ fn interface_metric(luid: u64, v4: bool) -> Option<u32> {
     }
 }
 
+/// Have the adapter's addresses work at once. By default Windows first asks
+/// the network for three seconds whether someone else has them, which makes
+/// no sense inside a tunnel. Windows forgets this when it restarts.
+pub fn trust_addresses(luid: u64) -> Result<()> {
+    for family in [AF_INET, AF_INET6] {
+        // SAFETY: a plain structure, filled in by the calls.
+        unsafe {
+            let mut row: MIB_IPINTERFACE_ROW = std::mem::zeroed();
+            InitializeIpInterfaceEntry(&mut row);
+            row.Family = family;
+            row.InterfaceLuid.Value = luid;
+            match GetIpInterfaceEntry(&mut row) {
+                // The family is turned off there.
+                ERROR_NOT_FOUND | ERROR_FILE_NOT_FOUND => continue,
+                code => check(code, "reading the adapter's settings")?,
+            }
+            if row.DadTransmits == 0 {
+                continue;
+            }
+            row.DadTransmits = 0;
+            // The call wants it so for IPv4, whatever was read.
+            row.SitePrefixLength = 0;
+            check(
+                SetIpInterfaceEntry(&mut row),
+                "changing the adapter's settings",
+            )?;
+        }
+    }
+    Ok(())
+}
+
 /// An address of this computer.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Address {

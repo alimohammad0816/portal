@@ -403,6 +403,7 @@ impl Backend for OpenVpn {
                     _ = &mut stop_rx => return finish(&events, done_tx),
                 };
                 crate::windows::remember_servers(&runtime_dir, &remotes);
+                crate::windows::ready_adapters();
                 let _ = events.send((seq, Event::Remotes(remotes)));
                 portal_core::ovpn::strip_windows(&text)
             };

@@ -187,12 +187,14 @@ fn into_tunnel(own: &[&Address], v4: bool, tunnel: u64, tap: bool) -> Option<Hop
     Some(Hop { luid: tunnel, next })
 }
 
-/// The routes split tunneling needs, given the ones that are there.
+/// The routes split tunneling needs, given the ones that are there. `direct`
+/// says which families the physical network carries.
 fn wanted(
     split: &[Net],
     mode: SplitMode,
     routes: &[Route],
     hops: [Option<Hop>; 2],
+    direct: Direct,
     tunnel: u64,
     addresses: &[Address],
 ) -> BTreeMap<Net, Hop> {
@@ -233,9 +235,11 @@ fn wanted(
         }
         SplitMode::Include => {
             // Lets the daemon's sockets use the tunnel for any destination.
-            // Its high metric keeps everyone else on the physical network.
-            for v4 in [true, false] {
-                if let Some(h) = hops[usize::from(!v4)] {
+            // Its high metric keeps everyone else on the physical network, so
+            // there has to be one: on a network without IPv6 this would
+            // take all of that into the tunnel.
+            for (v4, direct) in [(true, direct.v4), (false, direct.v6)] {
+                if let Some(h) = hops[usize::from(!v4)].filter(|_| direct) {
                     out.insert(any(v4), h);
                 }
             }
@@ -284,7 +288,15 @@ fn sync(st: &mut State) -> Result<Direct> {
         .copied()
         .chain(st.dynamic.keys().map(|ip| host(*ip)))
         .collect();
-    let want = wanted(&split, st.spec.mode, &routes, hops, st.tunnel, &addresses);
+    let want = wanted(
+        &split,
+        st.spec.mode,
+        &routes,
+        hops,
+        direct,
+        st.tunnel,
+        &addresses,
+    );
 
     let mut have = HashSet::new();
     let (mut added, mut removed, mut failed) = (0, 0, None);
@@ -614,6 +626,10 @@ mod tests {
             SplitMode::Exclude,
             &routes,
             [Some(gw), None],
+            Direct {
+                v4: true,
+                v6: false,
+            },
             TUN,
             &addrs,
         );
@@ -653,18 +669,24 @@ mod tests {
 
         let into = into_tunnel(&own, true, TUN, false);
         let addrs = [address(NIC, "192.168.1.50", 24), v4.clone()];
-        let got = wanted(
-            &[net("1.2.3.4"), net("2a01::/16")],
-            SplitMode::Include,
-            &[],
-            [into, None],
-            TUN,
-            &addrs,
-        );
+        let listed = |hops, v6| {
+            let direct = Direct { v4: true, v6 };
+            let split = [net("1.2.3.4"), net("2a01::/16")];
+            let mode = SplitMode::Include;
+            let got = wanted(&split, mode, &[], hops, direct, TUN, &addrs);
+            got.into_keys().collect::<Vec<_>>()
+        };
         assert_eq!(
-            got.keys().copied().collect::<Vec<_>>(),
+            listed([into, None], false),
             [net("0.0.0.0/0"), net("1.2.3.4")]
         );
+        // Without IPv6 outside, the rest of it must not end up in the tunnel.
+        let into6 = Some(hop("::", TUN));
+        assert_eq!(
+            listed([into, into6], false),
+            [net("0.0.0.0/0"), net("1.2.3.4"), net("2a01::/16")]
+        );
+        assert!(listed([into, into6], true).contains(&net("::/0")));
     }
 
     #[test]
