@@ -10,10 +10,10 @@ use std::{os::unix::fs::PermissionsExt, path::Path};
 use anyhow::{Context, Result};
 use futures_util::StreamExt;
 use portal_core::names::OBJECT_PATH;
+#[cfg(unix)]
+use tokio::net::UnixListener;
 #[cfg(windows)]
 use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
-#[cfg(unix)]
-use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::broadcast;
 use tracing::{debug, warn};
 use zbus::object_server::SignalEmitter;
@@ -265,7 +265,7 @@ mod tests {
         let connect = || async {
             #[cfg(unix)]
             let builder = {
-                let s = UnixStream::connect(&path).await.unwrap();
+                let s = tokio::net::UnixStream::connect(&path).await.unwrap();
                 zbus::connection::Builder::unix_stream(s)
             };
             #[cfg(windows)]

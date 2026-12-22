@@ -11,19 +11,19 @@ $stage = "$work\stage"
 Remove-Item $stage -Recurse -Force -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Force "$work\downloads", $stage, "$stage\bin", "$stage\openvpn\ssl\modules", "$stage\licenses" | Out-Null
 
-# Download once, unpack zips and .msi files next to it; the folder.
+# Download once and unpack the zip or .msi next to it; the folder.
 function Get-Pinned($url, $sha256) {
   $file = "$work\downloads\$(Split-Path $url -Leaf)"
-  if (-not (Test-Path $file)) { curl.exe -fsSL --retry 3 -o $file $url; if ($LASTEXITCODE) { throw "downloading $url" } }
-  $have = (Get-FileHash $file -Algorithm SHA256).Hash
-  if ($have -ne $sha256) { Remove-Item $file; throw "$url has checksum $have, not $sha256" }
+  $good = { (Test-Path $file) -and (Get-FileHash $file -Algorithm SHA256).Hash -eq $sha256 }
+  if (-not (& $good)) { curl.exe -fsSL --retry 3 -o $file $url; if ($LASTEXITCODE) { throw "downloading $url" } }
+  if (-not (& $good)) { Remove-Item $file; throw "$url doesn't have the checksum $sha256" }
+  # Unpacked anew each time: CI's cache of target keeps only some of it.
   $dir = "$file.unpacked"
-  if (-not (Test-Path $dir)) {
-    if ($file -like '*.zip') { Expand-Archive $file $dir }
-    else {
-      $p = Start-Process msiexec -Wait -PassThru -ArgumentList '/a', "`"$file`"", '/qn', "TARGETDIR=`"$dir`""
-      if ($p.ExitCode) { throw "unpacking $file ($($p.ExitCode))" }
-    }
+  Remove-Item $dir -Recurse -Force -ErrorAction SilentlyContinue
+  if ($file -like '*.zip') { Expand-Archive $file $dir }
+  else {
+    $p = Start-Process msiexec -Wait -PassThru -ArgumentList '/a', "`"$file`"", '/qn', "TARGETDIR=`"$dir`""
+    if ($p.ExitCode) { throw "unpacking $file ($($p.ExitCode))" }
   }
   $dir
 }
