@@ -236,10 +236,9 @@ Check 'connects at once, every time' {
   # The first time may take longer, until a setting of the adapter counts.
   $first, $rest = $times
   $rest = $rest | Sort-Object
-  # WSL 2's network loses the first packets now and then, also of OpenVPN
-  # alone. They're sent again after two seconds, and four after that.
-  $most = if ($wsl -eq 2) { 9 } else { 2 }
-  $first -lt [Math]::Max(5, $most) -and $rest[4] -lt 2 -and $rest[-1] -lt $most
+  # In WSL 2 the test's server now and then answers a first packet only
+  # seconds after getting it (tcpdump shows both), so there only most count.
+  $rest[4] -lt 2 -and ($wsl -eq 2 -or ($first -lt 5 -and $rest[-1] -lt 2))
 }
 $null = Portal disconnect
 
