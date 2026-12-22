@@ -8,8 +8,6 @@ name: Windows
 on:
   workflow_call:
   workflow_dispatch:
-  push:
-    branches: [windows-port]
 
 permissions:
   contents: read
