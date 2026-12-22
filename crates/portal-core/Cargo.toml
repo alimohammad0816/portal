@@ -16,5 +16,17 @@ zbus.workspace = true
 tokio.workspace = true
 zbus = { workspace = true, features = ["p2p"] }
 
+[target.'cfg(windows)'.dependencies]
+async-trait = "0.1"
+tokio.workspace = true
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+] }
+windows-version = "0.1"
+zbus = { workspace = true, features = ["p2p"] }
+
 [dev-dependencies]
 tempfile.workspace = true

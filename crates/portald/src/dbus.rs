@@ -40,7 +40,7 @@ pub struct DaemonIface {
 }
 
 /// Who may change things.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub enum Auth {
     /// Development: only the user's own processes can reach us anyway.
     Anyone,
@@ -50,7 +50,16 @@ pub enum Auth {
     /// The user on the other end of the socket decides.
     #[cfg(target_os = "macos")]
     Peer(u32),
+    /// The user on the other end of the pipe decides.
+    #[cfg(windows)]
+    Peer(crate::windows::peer::Peer),
 }
+
+/// A package from a client, see [`portal_core::proxy::Package`].
+#[cfg(unix)]
+type Package = zbus::zvariant::OwnedFd;
+#[cfg(windows)]
+type Package = Vec<u8>;
 
 fn failed(e: anyhow::Error) -> fdo::Error {
     fdo::Error::Failed(format!("{e:#}"))
@@ -85,19 +94,28 @@ impl DaemonIface {
         hdr: &Header<'_>,
         action: &str,
     ) -> fdo::Result<()> {
-        #[cfg(target_os = "macos")]
-        let _ = (conn, hdr);
-        match self.auth {
+        #[cfg(not(target_os = "linux"))]
+        let _ = (conn, hdr, action);
+        match &self.auth {
             Auth::Anyone => Ok(()),
             #[cfg(target_os = "linux")]
             Auth::Polkit => polkit(conn, hdr, action).await,
             #[cfg(target_os = "macos")]
-            Auth::Peer(uid) if crate::macos::may_control(uid) => Ok(()),
+            Auth::Peer(uid) if crate::macos::may_control(*uid) => Ok(()),
             #[cfg(target_os = "macos")]
             Auth::Peer(uid) => {
                 tracing::debug!("refusing {action} for user {uid}");
                 Err(fdo::Error::AccessDenied(
                     "Only the user at this Mac or an administrator can do that.".into(),
+                ))
+            }
+            #[cfg(windows)]
+            Auth::Peer(peer) if peer.may_control() => Ok(()),
+            #[cfg(windows)]
+            Auth::Peer(peer) => {
+                tracing::debug!("refusing {action} for {peer}");
+                Err(fdo::Error::AccessDenied(
+                    "Only the user at this computer or an administrator can do that.".into(),
                 ))
             }
         }
@@ -145,6 +163,12 @@ async fn caller_pid(conn: &Connection, _hdr: &Header<'_>) -> fdo::Result<u32> {
         .ok()
         .and_then(|c| c.process_id())
         .ok_or_else(|| fdo::Error::AccessDenied("no process id".into()))
+}
+
+/// Only Linux can move a process, so nobody needs to know which it was.
+#[cfg(windows)]
+async fn caller_pid(_conn: &Connection, _hdr: &Header<'_>) -> fdo::Result<u32> {
+    Ok(0)
 }
 
 impl Notice {
@@ -339,13 +363,19 @@ impl DaemonIface {
         &self,
         #[zbus(header)] hdr: Header<'_>,
         #[zbus(connection)] conn: &Connection,
-        package: zbus::zvariant::OwnedFd,
+        package: Package,
         signature: String,
     ) -> fdo::Result<String> {
         self.authorize(conn, &hdr, ACTION_UPDATE).await?;
-        let file = std::fs::File::from(std::os::fd::OwnedFd::from(package));
         let cache = self.cache_dir.clone();
-        tokio::task::spawn_blocking(move || crate::update::install(file, &signature, &cache))
+        let install = move || {
+            #[cfg(unix)]
+            let data = crate::update::read(std::os::fd::OwnedFd::from(package).into())?;
+            #[cfg(windows)]
+            let data = package;
+            crate::update::install(&data, &signature, &cache)
+        };
+        tokio::task::spawn_blocking(install)
             .await
             .map_err(|e| fdo::Error::Failed(e.to_string()))?
             .map_err(failed)

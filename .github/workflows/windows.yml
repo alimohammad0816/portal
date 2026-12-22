@@ -1,0 +1,81 @@
+name: Windows
+
+# Checks the Windows code, builds the installer, and uses it for real
+# (packaging/ci/windows-test.ps1) on the two systems GitHub has: one with
+# Windows 11 24H2's network features, and one from before Windows 11, which
+# stands in for Windows 10. Called by the CI and Release workflows.
+
+on:
+  workflow_call:
+  workflow_dispatch:
+  push:
+    branches: [windows-port]
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    name: Build
+    runs-on: windows-2025
+    env:
+      # Baked into the app so it knows where to look for updates.
+      PORTAL_UPDATE_REPO: ${{ github.repository }}
+      # No Visual C++ runtime to install.
+      RUSTFLAGS: -C target-feature=+crt-static
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: package
+
+      - name: Clippy
+        run: packaging/ci/annotate.sh "Clippy" cargo clippy -p portald -p portal-cli -p portal-core --all-targets --locked -- -D warnings
+
+      - name: Tests
+        run: packaging/ci/annotate.sh "Tests" cargo test -p portald -p portal-cli -p portal-core --locked
+
+      - name: Service and CLI
+        run: |
+          packaging/ci/annotate.sh "Service" cargo build --release --locked -p portald -p portal-cli
+          cp target/release/portal.exe target/release/portal-desktop.exe
+
+      - name: Package
+        run: |
+          v=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          packaging/ci/annotate.sh "Package" pwsh -File packaging/windows/build.ps1 "out/portal-$v-x64-setup.exe"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: packages-windows
+          path: out/*
+          if-no-files-found: error
+
+  use:
+    name: Use on ${{ matrix.os }}
+    needs: package
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2025, windows-2022]
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: packages-windows
+          path: out
+
+      - name: Install, connect, split, disconnect, remove
+        shell: bash
+        run: packaging/ci/annotate.sh "Use on ${{ matrix.os }}" pwsh -File packaging/ci/windows-test.ps1 out/portal-*-x64-setup.exe

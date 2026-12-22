@@ -1,14 +1,14 @@
 //! Installing app updates. The desktop app downloads the release package
-//! for this system (`.deb`, `.rpm`, Arch `.pkg.tar.zst` or macOS `.pkg`) and its minisign
-//! signature as the user and hands the daemon an open file descriptor. The
-//! daemon (root) only installs packages that are signed by the release key
+//! for this system (`.deb`, `.rpm`, Arch `.pkg.tar.zst`, macOS `.pkg` or Windows `.exe`)
+//! and its minisign signature as the user and hands the daemon an open file
+//! descriptor (on Windows, the contents). The daemon (root) only installs packages that are signed by the release key
 //! compiled into it, are named `portal`, and are newer than the running
 //! version.
 
-use std::io::Read;
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+#[cfg(unix)]
+use std::{io::Read, os::unix::fs::OpenOptionsExt};
 
 use anyhow::{Context, Result, bail, ensure};
 use minisign_verify::{PublicKey, Signature};
@@ -104,6 +104,53 @@ fn package_info(format: PackageFormat, path: &Path) -> Result<(String, String)> 
             let _ = std::fs::remove_dir_all(&dir);
             Ok(parse_pkg_info(&info?))
         }
+        #[cfg(windows)]
+        PackageFormat::Exe => exe_info(path),
+        #[cfg(not(windows))]
+        PackageFormat::Exe => bail!("the update is for Windows"),
+    }
+}
+
+/// Name and version from the installer's version resource.
+#[cfg(windows)]
+fn exe_info(path: &Path) -> Result<(String, String)> {
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFileVersionInfoSizeW, GetFileVersionInfoW, VS_FIXEDFILEINFO, VerQueryValueW,
+    };
+
+    use crate::windows::wide;
+
+    let file = wide(path);
+    // SAFETY: the resource is copied into a buffer of the size Windows
+    // asked for, and the answers point into it.
+    unsafe {
+        let len = GetFileVersionInfoSizeW(file.as_ptr(), std::ptr::null_mut());
+        ensure!(len > 0, "the update isn't an installer of Portal");
+        let mut buf = vec![0u32; (len as usize).div_ceil(4)];
+        let ok = GetFileVersionInfoW(file.as_ptr(), 0, len, buf.as_mut_ptr().cast());
+        ensure!(ok != 0, "the update isn't an installer of Portal");
+        let query = |what: &str| {
+            let mut at = std::ptr::null_mut();
+            let mut n = 0;
+            let ok = VerQueryValueW(buf.as_ptr().cast(), wide(what).as_ptr(), &mut at, &mut n);
+            (ok != 0 && n > 0).then_some((at, n as usize))
+        };
+        // US English, Unicode.
+        let name = query(r"\StringFileInfo\040904b0\InternalName").map(|(at, n)| {
+            let chars = std::slice::from_raw_parts(at.cast::<u16>(), n);
+            String::from_utf16_lossy(chars)
+                .trim_end_matches('\0')
+                .to_string()
+        });
+        let (at, _) = query(r"\").context("the update has no version")?;
+        let v = &*at.cast::<VS_FIXEDFILEINFO>();
+        let version = format!(
+            "{}.{}.{}",
+            v.dwProductVersionMS >> 16,
+            v.dwProductVersionMS & 0xffff,
+            v.dwProductVersionLS >> 16
+        );
+        Ok((name.unwrap_or_default(), version))
     }
 }
 
@@ -161,13 +208,14 @@ fn installer(format: PackageFormat) -> Vec<&'static str> {
         PackageFormat::Rpm => vec!["/usr/bin/rpm", "-U"],
         PackageFormat::Arch => vec!["/usr/bin/pacman", "-U", "--noconfirm"],
         PackageFormat::Pkg => vec!["/usr/sbin/installer", "-target", "/", "-pkg"],
+        // Runs by itself.
+        PackageFormat::Exe => Vec::new(),
     }
 }
 
-/// Verify the package read from `source` and start installing it in a
-/// separate systemd unit (a session of its own on macOS), so the install survives the daemon being
-/// restarted by the package's own postinst script.
-pub fn install(mut source: std::fs::File, signature: &str, cache_dir: &Path) -> Result<String> {
+/// The package behind an open file.
+#[cfg(unix)]
+pub fn read(mut source: std::fs::File) -> Result<Vec<u8>> {
     let meta = source.metadata()?;
     ensure!(meta.is_file(), "the update must be a regular file");
     ensure!(meta.len() <= MAX_PACKAGE_BYTES, "the update is too large");
@@ -177,12 +225,19 @@ pub fn install(mut source: std::fs::File, signature: &str, cache_dir: &Path) -> 
         .by_ref()
         .take(MAX_PACKAGE_BYTES + 1)
         .read_to_end(&mut data)?;
+    Ok(data)
+}
+
+/// Verify a package and start installing it in a separate systemd unit (a
+/// session of its own on macOS), so the install survives the daemon being
+/// restarted by the package's own postinst script.
+pub fn install(data: &[u8], signature: &str, cache_dir: &Path) -> Result<String> {
     ensure!(
         data.len() as u64 <= MAX_PACKAGE_BYTES,
         "the update is too large"
     );
 
-    verify(&data, signature)?;
+    verify(data, signature)?;
 
     let format = PackageFormat::installed();
     std::fs::create_dir_all(cache_dir)?;
@@ -190,13 +245,14 @@ pub fn install(mut source: std::fs::File, signature: &str, cache_dir: &Path) -> 
     let _ = std::fs::remove_file(&path);
     {
         use std::io::Write;
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o644)
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        options.mode(0o644);
+        let mut f = options
             .open(&path)
             .with_context(|| format!("writing {}", path.display()))?;
-        f.write_all(&data)?;
+        f.write_all(data)?;
         f.sync_all()?;
     }
 
@@ -248,6 +304,16 @@ fn start(installer: &[&str], package: &Path) -> Result<()> {
     }
     let mut child = cmd.spawn().context("starting the installer")?;
     std::thread::spawn(move || child.wait());
+    Ok(())
+}
+
+/// The installer goes on when it stops this service.
+#[cfg(windows)]
+fn start(_installer: &[&str], package: &Path) -> Result<()> {
+    crate::windows::setup::quiet(package)
+        .arg("/S")
+        .spawn()
+        .context("starting the installer")?;
     Ok(())
 }
 

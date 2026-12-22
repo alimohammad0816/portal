@@ -4,15 +4,19 @@
 
 use std::path::PathBuf;
 use std::process::Stdio;
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
+#[cfg(windows)]
+use portal_core::names::TAP_IFACE;
 use portal_core::names::TUNNEL_IFACE;
 use portal_core::{InputKind, InputRequest};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+#[cfg(unix)]
 use tokio::net::UnixStream;
-use tokio::process::Command;
-use tokio::sync::{mpsc, oneshot};
+use tokio::process::{Child, Command};
+use tokio::sync::{Notify, mpsc, oneshot};
 use tracing::{debug, warn};
 
 /// What a session reports back to the manager.
@@ -30,6 +34,9 @@ pub enum Event {
         tx: u64,
     },
     Log(String),
+    /// The addresses OpenVPN is about to try.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    Remotes(Vec<std::net::IpAddr>),
     /// Something went wrong; the session is about to end.
     Fatal(String),
     /// The tunnel's DNS was configured (or failed to be). Sent by the
@@ -111,6 +118,7 @@ pub type EventTx = mpsc::UnboundedSender<(u64, Event)>;
 /// How long OpenVPN gets to act on a management `signal SIGTERM`.
 const STOP_GRACE: Duration = Duration::from_secs(3);
 /// And then on a real SIGTERM, before it's killed.
+#[cfg(unix)]
 const KILL_GRACE: Duration = Duration::from_secs(2);
 
 pub trait Backend: Send + Sync {
@@ -151,6 +159,191 @@ impl OpenVpn {
     }
 }
 
+/// How to start OpenVPN for one session.
+struct Run {
+    binary: PathBuf,
+    config: PathBuf,
+    dev_type: String,
+    args: Vec<String>,
+    disable_dns_updown: bool,
+    disable_dco: bool,
+}
+
+impl Run {
+    fn spawn(&self, door: &Door, dco: bool) -> Result<Child> {
+        let mut cmd = Command::new(&self.binary);
+        cmd.arg("--config").arg(&self.config);
+        // Options after --config override the profile's: a fixed device
+        // name lets the firewall and DNS find the tunnel.
+        cmd.args(["--dev", TUNNEL_IFACE, "--dev-type", &self.dev_type]);
+        if cfg!(target_os = "macos") {
+            // Without this it takes the first free number.
+            cmd.args(["--dev-node", TUNNEL_IFACE]);
+        }
+        #[cfg(windows)]
+        {
+            // Each kind of adapter has its own driver.
+            cmd.args(["--dev-node", if dco { TUNNEL_IFACE } else { TAP_IFACE }]);
+            // OpenVPN would set the DNS itself; we do that, by what its log
+            // says was pushed.
+            for option in ["dhcp-option", "dns ", "block-outside-dns", "register-dns"] {
+                cmd.args(["--pull-filter", "ignore", option]);
+            }
+            cmd.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
+        }
+        if self.disable_dns_updown {
+            cmd.args(["--dns-updown", "disable"]);
+        }
+        if self.disable_dco || (cfg!(windows) && !dco) {
+            cmd.arg("--disable-dco");
+        }
+        cmd.args(&self.args);
+        cmd.arg("--management")
+            .args(door.address())
+            .args(["--management-hold", "--management-query-passwords"])
+            .args(["--auth-retry", "none", "--auth-nocache"])
+            .args(["--verb", "3", "--suppress-timestamps"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        let child = cmd
+            .spawn()
+            .with_context(|| format!("starting {}", self.binary.display()))?;
+        #[cfg(windows)]
+        if let Some(h) = child.raw_handle() {
+            crate::windows::job::adopt(h);
+        }
+        Ok(child)
+    }
+}
+
+/// Where the daemon and OpenVPN meet to talk: a socket in a private folder
+/// that OpenVPN listens on.
+#[cfg(unix)]
+struct Door(PathBuf);
+
+#[cfg(unix)]
+impl Door {
+    fn open(dir: &std::path::Path, seq: u64) -> Result<Door> {
+        let path = dir.join(format!("mgmt-{seq}.sock"));
+        let _ = std::fs::remove_file(&path);
+        Ok(Door(path))
+    }
+
+    fn address(&self) -> [std::ffi::OsString; 2] {
+        [self.0.clone().into(), "unix".into()]
+    }
+
+    async fn meet(&self, child: &mut Child) -> Result<UnixStream> {
+        for _ in 0..100 {
+            if let Ok(s) = UnixStream::connect(&self.0).await {
+                return Ok(s);
+            }
+            check_running(child)?;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        anyhow::bail!("OpenVPN did not open its management socket")
+    }
+}
+
+#[cfg(unix)]
+impl Drop for Door {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// Where the daemon and OpenVPN meet to talk. On Windows OpenVPN only knows
+/// TCP, which any program could use, so the daemon does the listening and
+/// looks at who called.
+#[cfg(windows)]
+struct Door(tokio::net::TcpListener);
+
+#[cfg(windows)]
+impl Door {
+    fn open(_dir: &std::path::Path, _seq: u64) -> Result<Door> {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0))?;
+        listener.set_nonblocking(true)?;
+        Ok(Door(tokio::net::TcpListener::from_std(listener)?))
+    }
+
+    fn address(&self) -> [std::ffi::OsString; 3] {
+        let port = self.0.local_addr().map(|a| a.port()).unwrap_or_default();
+        [
+            "127.0.0.1".into(),
+            port.to_string().into(),
+            "--management-client".into(),
+        ]
+    }
+
+    async fn meet(&self, child: &mut Child) -> Result<tokio::net::TcpStream> {
+        for _ in 0..200 {
+            let wait = Duration::from_millis(50);
+            if let Ok(caller) = tokio::time::timeout(wait, self.0.accept()).await {
+                let (stream, peer) = caller?;
+                let us = stream.local_addr()?;
+                let caller = crate::windows::iphlp::connections()?
+                    .into_iter()
+                    .find(|c| c.local == peer && c.peer == us);
+                if caller.is_some_and(|c| Some(c.pid) == child.id()) {
+                    return Ok(stream);
+                }
+                warn!("refusing a program that isn't OpenVPN");
+                continue;
+            }
+            check_running(child)?;
+        }
+        anyhow::bail!("OpenVPN did not open its management connection")
+    }
+}
+
+fn check_running(child: &mut Child) -> Result<()> {
+    if let Some(status) = child.try_wait()? {
+        anyhow::bail!("OpenVPN exited before it was ready ({status}). Check the log for details.");
+    }
+    Ok(())
+}
+
+/// What OpenVPN's log says about data channel offload. Some options rule it
+/// out, and only OpenVPN knows which. Elsewhere it goes on without; on
+/// Windows that takes another adapter, so it's started again.
+#[derive(Default)]
+struct Offload {
+    /// The options have been looked at.
+    ready: Notify,
+    refused: Notify,
+}
+
+impl Offload {
+    fn read(&self, line: &str) {
+        if line.starts_with("library versions:") {
+            self.ready.notify_one();
+        }
+        let line = line.to_ascii_lowercase();
+        if line.contains("data channel offload") && line.contains("disabl") {
+            self.refused.notify_one();
+        }
+    }
+}
+
+/// Pass OpenVPN's output on as log lines.
+fn forward_log(
+    from: impl tokio::io::AsyncRead + Unpin + Send + 'static,
+    seq: u64,
+    events: &EventTx,
+    offload: Arc<Offload>,
+) {
+    let events = events.clone();
+    tokio::spawn(async move {
+        let mut lines = BufReader::new(from).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            offload.read(&line);
+            let _ = events.send((seq, Event::Log(line)));
+        }
+    });
+}
+
 impl Backend for OpenVpn {
     fn start(
         &self,
@@ -161,54 +354,35 @@ impl Backend for OpenVpn {
     ) -> Result<SessionHandle> {
         std::fs::create_dir_all(&self.runtime_dir)
             .with_context(|| format!("creating {}", self.runtime_dir.display()))?;
-        let socket = self.runtime_dir.join(format!("mgmt-{seq}.sock"));
-        let _ = std::fs::remove_file(&socket);
+        let door = Door::open(&self.runtime_dir, seq)?;
         let dev_type = portal_core::ovpn::sanitize(&launch.config)
             .map(|p| p.dev_type)
             .unwrap_or_else(|_| "tun".into());
         if cfg!(target_os = "macos") && dev_type == "tap" {
             anyhow::bail!("This profile needs a bridged (tap) tunnel, which macOS doesn't have.");
         }
-        let config: PathBuf = self.runtime_dir.join(format!("session-{seq}.ovpn"));
-
-        let mut cmd = Command::new(&self.binary);
-        cmd.arg("--config").arg(&config);
-        // Options after --config override the profile's: a fixed device
-        // name lets the firewall and DNS find the tunnel.
-        cmd.args(["--dev", TUNNEL_IFACE, "--dev-type", &dev_type]);
-        if cfg!(target_os = "macos") {
-            // Without this it takes the first free number.
-            cmd.args(["--dev-node", TUNNEL_IFACE]);
+        if launch.disable_dco && !self.has_dco {
+            let _ = events.send((
+                seq,
+                Event::Log("This OpenVPN has no DCO; nothing to turn off.".into()),
+            ));
         }
-        if self.disable_dns_updown {
-            cmd.args(["--dns-updown", "disable"]);
-        }
-        if launch.disable_dco {
-            if self.has_dco {
-                cmd.arg("--disable-dco");
-            } else {
-                let _ = events.send((
-                    seq,
-                    Event::Log("This OpenVPN has no DCO; nothing to turn off.".into()),
-                ));
-            }
-        }
-        cmd.args(&launch.args);
-        cmd.arg("--management")
-            .arg(&socket)
-            .arg("unix")
-            .args(["--management-hold", "--management-query-passwords"])
-            .args(["--auth-retry", "none", "--auth-nocache"])
-            .args(["--verb", "3", "--suppress-timestamps"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
-        let binary = self.binary.clone();
+        // Without it, Windows needs the other adapter.
+        let mut dco = self.has_dco && !launch.disable_dco && dev_type != "tap";
+        let run = Run {
+            binary: self.binary.clone(),
+            config: self.runtime_dir.join(format!("session-{seq}.ovpn")),
+            dev_type,
+            args: launch.args,
+            disable_dns_updown: self.disable_dns_updown,
+            disable_dco: launch.disable_dco && self.has_dco,
+        };
+        #[cfg(windows)]
+        let runtime_dir = self.runtime_dir.clone();
 
         let (stop_tx, mut stop_rx) = oneshot::channel();
         let (done_tx, done_rx) = oneshot::channel();
-        let (input_tx, input_rx) = mpsc::unbounded_channel();
+        let (input_tx, mut input_rx) = mpsc::unbounded_channel();
         tokio::spawn(async move {
             let finish = |events: &EventTx, done_tx: oneshot::Sender<()>| {
                 let _ = events.send((seq, Event::Exited));
@@ -222,72 +396,98 @@ impl Backend for OpenVpn {
                 text = pin_remote_hosts(launch.config, seq, &events) => text,
                 _ = &mut stop_rx => return finish(&events, done_tx),
             };
-            let spawned = crate::profiles::write_private(&config, text.as_bytes()).and_then(|()| {
-                cmd.spawn()
-                    .with_context(|| format!("starting {}", binary.display()))
-            });
-            let mut child = match spawned {
-                Ok(c) => c,
-                Err(e) => {
-                    let _ = std::fs::remove_file(&config);
+            #[cfg(windows)]
+            let text = {
+                let remotes = tokio::select! {
+                    ips = remote_addresses(&text) => ips,
+                    _ = &mut stop_rx => return finish(&events, done_tx),
+                };
+                crate::windows::remember_servers(&runtime_dir, &remotes);
+                let _ = events.send((seq, Event::Remotes(remotes)));
+                portal_core::ovpn::strip_windows(&text)
+            };
+            loop {
+                let offload = Arc::new(Offload::default());
+                let spawned = crate::profiles::write_private(&run.config, text.as_bytes())
+                    .and_then(|()| run.spawn(&door, dco));
+                let mut child = match spawned {
+                    Ok(c) => c,
+                    Err(e) => {
+                        let _ = std::fs::remove_file(&run.config);
+                        warn!("session {seq}: {e:#}");
+                        let _ = events.send((seq, Event::Fatal(format!("{e:#}"))));
+                        return finish(&events, done_tx);
+                    }
+                };
+
+                // OpenVPN logs to stdout; stderr carries the odd early error.
+                if let Some(stderr) = child.stderr.take() {
+                    forward_log(stderr, seq, &events, offload.clone());
+                }
+                if let Some(stdout) = child.stdout.take() {
+                    forward_log(stdout, seq, &events, offload.clone());
+                }
+
+                let result = run_management(
+                    seq,
+                    &door,
+                    &creds,
+                    &events,
+                    &mut stop_rx,
+                    &mut input_rx,
+                    &mut child,
+                    dco.then_some(&*offload),
+                )
+                .await;
+                // OpenVPN has read its config long ago; it holds
+                // secrets-adjacent material (keys), so don't leave it lying
+                // around.
+                let _ = std::fs::remove_file(&run.config);
+                let again = matches!(result, Ok(End::WithoutDco));
+                if again {
+                    let _ = child.start_kill();
+                }
+                if let Err(e) = result {
                     warn!("session {seq}: {e:#}");
                     let _ = events.send((seq, Event::Fatal(format!("{e:#}"))));
-                    return finish(&events, done_tx);
                 }
-            };
-
-            // OpenVPN logs to stdout; stderr carries the odd early error.
-            if let Some(stderr) = child.stderr.take() {
-                let ev = events.clone();
-                tokio::spawn(async move {
-                    let mut lines = BufReader::new(stderr).lines();
-                    while let Ok(Some(line)) = lines.next_line().await {
-                        let _ = ev.send((seq, Event::Log(line)));
+                // Give OpenVPN a moment to tear down routes, then make sure
+                // it's gone.
+                let clean = match tokio::time::timeout(Duration::from_secs(5), child.wait()).await {
+                    Ok(Ok(status)) => {
+                        debug!("session {seq}: openvpn exited with {status}");
+                        // Windows has a code for killed processes too.
+                        status.code().is_some() && !cfg!(windows)
                     }
-                });
-            }
-            if let Some(stdout) = child.stdout.take() {
-                let ev = events.clone();
-                tokio::spawn(async move {
-                    let mut lines = BufReader::new(stdout).lines();
-                    while let Ok(Some(line)) = lines.next_line().await {
-                        let _ = ev.send((seq, Event::Log(line)));
+                    _ => {
+                        let _ = child.kill().await;
+                        false
                     }
-                });
-            }
-
-            let result =
-                run_management(seq, &socket, &creds, &events, stop_rx, input_rx, &mut child).await;
-            // OpenVPN has read its config long ago; it holds secrets-adjacent
-            // material (keys), so don't leave it lying around.
-            let _ = std::fs::remove_file(&config);
-            if let Err(e) = result {
-                warn!("session {seq}: {e:#}");
-                let _ = events.send((seq, Event::Fatal(format!("{e:#}"))));
-            }
-            // Give OpenVPN a moment to tear down routes, then make sure it's gone.
-            let clean = match tokio::time::timeout(Duration::from_secs(5), child.wait()).await {
-                Ok(Ok(status)) => {
-                    debug!("session {seq}: openvpn exited with {status}");
-                    status.code().is_some()
+                };
+                // Killed: it couldn't remove its tunnel device (and the
+                // routes through it). A DCO device outlives the process
+                // otherwise. On macOS the device always goes with the
+                // process. On Windows the adapters stay, without the routes.
+                #[cfg(windows)]
+                if !clean {
+                    crate::windows::remove_routes(&runtime_dir);
                 }
-                _ => {
-                    let _ = child.kill().await;
-                    false
+                if !clean && cfg!(target_os = "linux") {
+                    let _ = Command::new("ip")
+                        .args(["link", "delete", TUNNEL_IFACE])
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .status()
+                        .await;
                 }
-            };
-            // Killed: it couldn't remove its tunnel device (and the routes
-            // through it). A DCO device outlives the process otherwise. On
-            // macOS the device always goes with the process.
-            if !clean && cfg!(target_os = "linux") {
-                let _ = Command::new("ip")
-                    .args(["link", "delete", TUNNEL_IFACE])
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .status()
-                    .await;
+                if !again {
+                    break;
+                }
+                let line = "Portal: this connection can't use data channel offload; starting over without it";
+                let _ = events.send((seq, Event::Log(line.into())));
+                dco = false;
             }
-            let _ = std::fs::remove_file(&socket);
+            drop(door);
             finish(&events, done_tx);
         });
 
@@ -356,34 +556,66 @@ async fn pin_remote_hosts(text: String, seq: u64, events: &EventTx) -> String {
     portal_core::ovpn::pin_remotes(&text, |h| resolved.get(h).cloned().flatten())
 }
 
-async fn connect_socket(
-    path: &std::path::Path,
-    child: &mut tokio::process::Child,
-) -> Result<UnixStream> {
-    for _ in 0..100 {
-        if let Ok(s) = UnixStream::connect(path).await {
-            return Ok(s);
+/// Every address OpenVPN may connect to.
+#[cfg(windows)]
+async fn remote_addresses(text: &str) -> Vec<std::net::IpAddr> {
+    let Ok(config) = portal_core::ovpn::sanitize(text) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for r in &config.remotes {
+        match r.host.parse() {
+            Ok(ip) => out.push(ip),
+            // In a `<connection>` block; OpenVPN will look it up again.
+            Err(_) => {
+                let found = tokio::net::lookup_host((r.host.as_str(), 0));
+                if let Ok(Ok(found)) = tokio::time::timeout(RESOLVE_TIMEOUT, found).await {
+                    out.extend(found.map(|a| a.ip()));
+                }
+            }
         }
-        if let Some(status) = child.try_wait()? {
-            anyhow::bail!(
-                "OpenVPN exited before it was ready ({status}). Check the log for details."
-            );
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    anyhow::bail!("OpenVPN did not open its management socket")
+    out.sort();
+    out.dedup();
+    out
 }
 
+/// How a session's conversation ended.
+enum End {
+    Over,
+    /// It has to start again without data channel offload.
+    WithoutDco,
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn run_management(
     seq: u64,
-    socket: &std::path::Path,
+    door: &Door,
     creds: &Credentials,
     events: &EventTx,
-    mut stop: oneshot::Receiver<()>,
-    mut input: mpsc::UnboundedReceiver<String>,
-    child: &mut tokio::process::Child,
-) -> Result<()> {
-    let stream = connect_socket(socket, child).await?;
+    stop: &mut oneshot::Receiver<()>,
+    input: &mut mpsc::UnboundedReceiver<String>,
+    child: &mut Child,
+    offload: Option<&Offload>,
+) -> Result<End> {
+    let stream = door.meet(child).await?;
+    let offload = offload.filter(|_| cfg!(windows));
+    if let Some(o) = offload {
+        let _ = tokio::time::timeout(Duration::from_secs(2), o.ready.notified()).await;
+        if tokio::time::timeout(Duration::ZERO, o.refused.notified())
+            .await
+            .is_ok()
+        {
+            return Ok(End::WithoutDco);
+        }
+    }
+    let refused = async {
+        match offload {
+            Some(o) => o.refused.notified().await,
+            None => std::future::pending().await,
+        }
+    };
+    tokio::pin!(refused);
     let (rd, mut wr) = stream.into_split();
     let mut lines = BufReader::new(rd).lines();
 
@@ -400,13 +632,16 @@ async fn run_management(
     tokio::pin!(deadline);
     loop {
         tokio::select! {
-            _ = &mut stop, if !stopping => {
+            _ = &mut *stop, if !stopping => {
                 stopping = true;
                 wr.write_all(b"signal SIGTERM\n").await?;
                 deadline.as_mut().reset(tokio::time::Instant::now() + STOP_GRACE);
             }
+            () = &mut refused, if !stopping => return Ok(End::WithoutDco),
             _ = &mut deadline, if stopping => {
                 escalation += 1;
+                // Windows has nothing in between.
+                #[cfg(unix)]
                 if escalation == 1 {
                     warn!("session {seq}: OpenVPN didn't stop; sending SIGTERM");
                     if let Some(pid) = child.id() {
@@ -414,17 +649,17 @@ async fn run_management(
                         unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
                     }
                     deadline.as_mut().reset(tokio::time::Instant::now() + KILL_GRACE);
-                } else {
-                    warn!("session {seq}: OpenVPN still running; killing it");
-                    let _ = child.start_kill();
-                    return Ok(());
+                    continue;
                 }
+                warn!("session {seq}: OpenVPN still running after {escalation} tries; killing it");
+                let _ = child.start_kill();
+                return Ok(End::Over);
             }
             Some(cmd) = input.recv() => {
                 wr.write_all(cmd.as_bytes()).await?;
             }
             line = lines.next_line() => {
-                let Some(line) = line? else { return Ok(()) };
+                let Some(line) = line? else { return Ok(End::Over) };
                 for reply in handle_line(&line, creds, seq, events)? {
                     wr.write_all(reply.as_bytes()).await?;
                 }
@@ -983,8 +1218,26 @@ mod tests {
         ));
     }
 
+    #[tokio::test]
+    async fn notices_when_offload_is_ruled_out() {
+        for (line, refused) in [
+            ("Note: --fragment disables data channel offload.", true),
+            (
+                "OPTIONS ERROR: pushed options are incompatible with data channel offload. Use --disable-dco to connect to this server",
+                true,
+            ),
+            ("DCO version: 2.8.0", false),
+        ] {
+            let o = Offload::default();
+            o.read(line);
+            let found = tokio::time::timeout(Duration::ZERO, o.refused.notified()).await;
+            assert_eq!(found.is_ok(), refused, "{line}");
+        }
+    }
+
     /// A stand-in for OpenVPN stuck in a blocking call: it opens the
     /// management socket, then ignores the stop command and SIGTERM.
+    #[cfg(unix)]
     #[tokio::test]
     async fn stop_kills_an_unresponsive_openvpn() {
         use std::os::unix::fs::PermissionsExt;

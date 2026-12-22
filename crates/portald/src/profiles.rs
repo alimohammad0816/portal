@@ -1,9 +1,11 @@
 //! On-disk profile store: one sanitized `<id>.ovpn` per profile plus an
 //! `index.json` with the metadata shown in the UI. Everything is 0600 and
-//! owned by the daemon's user.
+//! owned by the daemon's user; on Windows the installer keeps others out of
+//! the folder above.
 
 use std::fs;
 use std::io::Write;
+#[cfg(unix)]
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
@@ -26,11 +28,11 @@ fn now() -> u64 {
 pub fn write_private(path: &Path, data: &[u8]) -> Result<()> {
     let tmp = path.with_extension("tmp");
     {
-        let mut f = fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        options.mode(0o600);
+        let mut f = options
             .open(&tmp)
             .with_context(|| format!("creating {}", tmp.display()))?;
         f.write_all(data)?;
@@ -43,6 +45,7 @@ pub fn write_private(path: &Path, data: &[u8]) -> Result<()> {
 impl ProfileStore {
     pub fn open(dir: PathBuf) -> Result<Self> {
         fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+        #[cfg(unix)]
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
         let index = dir.join("index.json");
         let profiles = match fs::read(&index) {
@@ -253,6 +256,8 @@ mod tests {
         assert_eq!(p.proto, "tcp");
         assert!(store.needs_credentials(&p.id));
         let path = store.config_path(&p.id).unwrap();
+        assert!(path.is_file());
+        #[cfg(unix)]
         assert_eq!(
             fs::metadata(&path).unwrap().permissions().mode() & 0o777,
             0o600

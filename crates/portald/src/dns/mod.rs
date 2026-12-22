@@ -1,21 +1,26 @@
-//! DNS for the tunnel: through systemd-resolved on Linux (`resolved`), and
-//! the system's dynamic store on macOS (`scutil`).
+//! DNS for the tunnel: through systemd-resolved on Linux (`resolved`), the
+//! system's dynamic store on macOS (`scutil`), and the name resolution
+//! policy table on Windows (`nrpt`).
 
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+#[cfg(any(windows, test))]
+mod nrpt;
 #[cfg(target_os = "linux")]
 mod resolved;
 #[cfg(any(target_os = "macos", test))]
 mod scutil;
 
+#[cfg(windows)]
+use self::nrpt as system;
 #[cfg(target_os = "linux")]
 use self::resolved as system;
 #[cfg(target_os = "macos")]
 use self::scutil as system;
 
-#[cfg(target_os = "macos")]
-pub use self::scutil::flush_cache;
+#[cfg(any(target_os = "macos", windows))]
+pub use self::system::flush_cache;
 pub use self::system::{configure, system_servers};
 
 /// Counts resets. Setting DNS takes a moment and runs in the background, so

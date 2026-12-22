@@ -1,6 +1,7 @@
 //! `portald`: owns the VPN connection. Runs as root under systemd on the
-//! system bus (Linux) or under launchd with a socket of its own (macOS);
-//! `--session --mock` runs it as a normal user for UI work.
+//! system bus (Linux), under launchd with a socket of its own (macOS), or as
+//! a service with a named pipe (Windows); `--session --mock` runs it as a
+//! normal user for UI work.
 
 mod backend;
 mod blocking;
@@ -8,7 +9,7 @@ mod dbus;
 mod dns;
 mod firewall;
 mod gateway;
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", windows, test))]
 mod ipc;
 #[cfg(target_os = "macos")]
 mod macos;
@@ -16,7 +17,10 @@ mod manager;
 mod profiles;
 mod split;
 mod update;
+#[cfg(windows)]
+mod windows;
 
+#[cfg(unix)]
 use std::io::IsTerminal;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -56,7 +60,20 @@ mod defaults {
     pub const CACHE: &str = "/var/db/portald/cache";
 }
 
-use defaults::OPENVPN;
+/// Everything is where the installer put it.
+#[cfg(windows)]
+mod defaults {
+    use std::path::PathBuf;
+    use std::sync::LazyLock;
+
+    use crate::windows::{data_dir, install_dir};
+
+    pub static OPENVPN: LazyLock<PathBuf> =
+        LazyLock::new(|| install_dir().join("openvpn").join("openvpn.exe"));
+    pub static STATE: LazyLock<PathBuf> = LazyLock::new(data_dir);
+    pub static RUNTIME: LazyLock<PathBuf> = LazyLock::new(|| data_dir().join("run"));
+    pub static CACHE: LazyLock<PathBuf> = LazyLock::new(|| data_dir().join("cache"));
+}
 
 #[derive(Parser, Debug)]
 #[command(version, about = "Portal VPN daemon")]
@@ -77,23 +94,111 @@ struct Args {
     #[arg(long, env = "CACHE_DIRECTORY")]
     cache_dir: Option<PathBuf>,
     /// OpenVPN binary.
-    #[arg(long, default_value = OPENVPN)]
-    openvpn: PathBuf,
+    #[arg(long)]
+    openvpn: Option<PathBuf>,
+    #[cfg(windows)]
+    #[command(subcommand)]
+    command: Option<Command>,
+}
+
+#[cfg(windows)]
+#[derive(clap::Subcommand, Debug, Clone, Copy)]
+enum Command {
+    /// Run as the Windows service.
+    Service,
+    /// Set up the service, drivers and network adapters (the installer
+    /// does this).
+    Install,
+    /// Stop the service, for replacing its files.
+    Stop,
+    /// Take out everything `install` set up.
+    Uninstall {
+        /// Remove profiles and settings too.
+        #[arg(long)]
+        purge: bool,
+    },
+}
+
+fn owned(p: &std::path::Path) -> PathBuf {
+    p.to_path_buf()
 }
 
 fn user_dir(env: &str, fallback: &str) -> PathBuf {
     std::env::var_os(env)
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(fallback)))
-        .unwrap_or_else(|| PathBuf::from("/tmp"))
+        .unwrap_or_else(std::env::temp_dir)
 }
 
+fn log_filter() -> tracing_subscriber::EnvFilter {
+    tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "portald=info".into())
+}
+
+#[cfg(windows)]
+fn main() -> Result<()> {
+    let args = Args::parse();
+    match args.command {
+        Some(Command::Service) => windows::service::run(serve),
+        Some(Command::Install) => noted(
+            windows::setup::install(),
+            &windows::data_dir().join("install.log"),
+        ),
+        Some(Command::Stop) => windows::setup::stop_service(),
+        Some(Command::Uninstall { purge }) => noted(
+            windows::setup::uninstall(purge),
+            &std::env::temp_dir().join("portal-uninstall.log"),
+        ),
+        None => {
+            tracing_subscriber::fmt()
+                .with_env_filter(log_filter())
+                .with_target(false)
+                .init();
+            let (_stop, stopped) = tokio::sync::oneshot::channel();
+            start(args, stopped)
+        }
+    }
+}
+
+/// Keep the reason of a failure: the installer has no place to show it.
+#[cfg(windows)]
+fn noted(result: Result<()>, log: &std::path::Path) -> Result<()> {
+    if let Err(e) = &result {
+        let _ = std::fs::write(log, format!("{e:#}\r\n"));
+    }
+    result
+}
+
+/// The service's own `main`.
+#[cfg(windows)]
+fn serve(stopped: tokio::sync::oneshot::Receiver<()>) -> Result<()> {
+    let args = Args::parse();
+    let log = windows::log::LogFile::open(&windows::data_dir().join("portald.log"))?;
+    tracing_subscriber::fmt()
+        .with_env_filter(log_filter())
+        .with_target(false)
+        .with_ansi(false)
+        .with_writer(move || log.clone())
+        .init();
+    start(args, stopped)
+}
+
+#[cfg(windows)]
+fn start(args: Args, stopped: tokio::sync::oneshot::Receiver<()>) -> Result<()> {
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?
+        .block_on(run(args, async move {
+            if stopped.await.is_err() {
+                // Not a service.
+                std::future::pending::<()>().await;
+            }
+        }))
+}
+
+#[cfg(unix)]
 fn main() -> Result<()> {
     tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "portald=info".into()),
-        )
+        .with_env_filter(log_filter())
         .with_target(false)
         // launchd writes our output to a file.
         .with_ansi(cfg!(target_os = "linux") || std::io::stdout().is_terminal())
@@ -107,10 +212,18 @@ fn main() -> Result<()> {
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?
-        .block_on(run(args))
+        .block_on(async {
+            use tokio::signal::unix::{SignalKind, signal};
+            let mut term = signal(SignalKind::terminate())?;
+            run(args, async move {
+                term.recv().await;
+            })
+            .await
+        })
 }
 
-async fn run(args: Args) -> Result<()> {
+/// Run until `stopped` or Ctrl+C.
+async fn run(args: Args, stopped: impl Future<Output = ()>) -> Result<()> {
     let (state_dir, runtime_dir, cache_dir) = if args.session {
         (
             args.state_dir
@@ -122,9 +235,12 @@ async fn run(args: Args) -> Result<()> {
         )
     } else {
         (
-            args.state_dir.unwrap_or_else(|| defaults::STATE.into()),
-            args.runtime_dir.unwrap_or_else(|| defaults::RUNTIME.into()),
-            args.cache_dir.unwrap_or_else(|| defaults::CACHE.into()),
+            args.state_dir
+                .unwrap_or_else(|| owned(defaults::STATE.as_ref())),
+            args.runtime_dir
+                .unwrap_or_else(|| owned(defaults::RUNTIME.as_ref())),
+            args.cache_dir
+                .unwrap_or_else(|| owned(defaults::CACHE.as_ref())),
         )
     };
     info!("portald {}", update::current_version());
@@ -136,12 +252,21 @@ async fn run(args: Args) -> Result<()> {
         tokio::spawn(macos::trim_log());
     }
 
+    #[cfg(windows)]
+    if !args.session {
+        std::fs::create_dir_all(&runtime_dir)?;
+        windows::clean_up(&runtime_dir);
+    }
+
     let store = ProfileStore::open(state_dir.join("profiles"))?;
     let backend: Arc<dyn Backend> = if args.mock {
         warn!("mock backend: connections are simulated");
         Arc::new(Mock)
     } else {
-        Arc::new(OpenVpn::new(args.openvpn, runtime_dir))
+        let openvpn = args
+            .openvpn
+            .unwrap_or_else(|| owned(defaults::OPENVPN.as_ref()));
+        Arc::new(OpenVpn::new(openvpn, runtime_dir))
     };
 
     let (notice_tx, notice_rx) = mpsc::unbounded_channel();
@@ -154,10 +279,9 @@ async fn run(args: Args) -> Result<()> {
     let mgr = Manager::spawn(store, backend, notice_tx, platform);
     publish(args.session, mgr.clone(), cache_dir, notice_rx).await?;
 
-    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     tokio::select! {
         _ = tokio::signal::ctrl_c() => {}
-        _ = term.recv() => {}
+        () = stopped => {}
     }
     info!("shutting down");
     let handle = mgr.lock().await.begin_disconnect();
@@ -210,17 +334,20 @@ async fn publish(
     Ok(())
 }
 
-/// Offer the manager to clients on our socket.
-#[cfg(target_os = "macos")]
+/// Offer the manager to clients on our socket or pipe.
+#[cfg(any(target_os = "macos", windows))]
 async fn publish(
     session: bool,
     mgr: Shared,
     cache_dir: PathBuf,
     mut notices: mpsc::UnboundedReceiver<Notice>,
 ) -> Result<()> {
+    #[cfg(target_os = "macos")]
     let path = portal_core::client::socket_path(session);
+    #[cfg(windows)]
+    let path = portal_core::client::pipe_name(session);
     let listener = ipc::listen(&path)?;
-    info!("listening on {}", path.display());
+    info!("listening on {path:?}");
     let (tx, _) = tokio::sync::broadcast::channel(256);
     let all = tx.clone();
     tokio::spawn(async move {
@@ -229,12 +356,12 @@ async fn publish(
             let _ = all.send(n);
         }
     });
-    tokio::spawn(ipc::serve(listener, tx, move |uid| DaemonIface {
+    tokio::spawn(ipc::serve(listener, tx, move |peer| DaemonIface {
         mgr: mgr.clone(),
         auth: if session {
             Auth::Anyone
         } else {
-            Auth::Peer(uid)
+            Auth::Peer(peer)
         },
         cache_dir: cache_dir.clone(),
     }));

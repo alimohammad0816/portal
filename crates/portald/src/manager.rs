@@ -75,6 +75,8 @@ pub struct Manager {
     settings: Settings,
     platform: Platform,
     firewall: Firewall,
+    /// Addresses OpenVPN may be trying.
+    remotes: Vec<IpAddr>,
     daemon_cgroup: Option<String>,
     resolver_cgroup: Option<String>,
     /// The tunnel dropped without the user asking; with the firewall on
@@ -175,6 +177,7 @@ impl Manager {
             firewall: Firewall::new(platform.system),
             split: Split::new(platform.system, daemon_cgroup.clone()),
             platform,
+            remotes: Vec::new(),
             daemon_cgroup,
             resolver_cgroup,
             blocked_after_drop: false,
@@ -836,6 +839,12 @@ impl Manager {
             server: active
                 .then(|| self.status.server_ip.as_deref()?.parse().ok())
                 .flatten(),
+            remotes: if active && !connected {
+                self.remotes.clone()
+            } else {
+                Vec::new()
+            },
+            persistent: self.settings.firewall == FirewallMode::Always,
             split,
         }
     }
@@ -1104,6 +1113,10 @@ impl Manager {
                     self.proxy_dns();
                     self.split.prepare_domains();
                 }
+            }
+            Event::Remotes(ips) => {
+                self.remotes = ips;
+                self.sync_firewall();
             }
             Event::GeoLoaded { .. } | Event::BlocklistLoaded { .. } => {}
             Event::NeedsInput {

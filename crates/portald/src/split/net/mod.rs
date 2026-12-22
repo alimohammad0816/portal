@@ -1,7 +1,8 @@
 //! Which way packets leave: the kernel side of split tunneling. Linux marks
 //! packets with nftables and routes them by mark (`linux`); macOS has no such
 //! marks, so split destinations get routes of their own and the packet filter
-//! refuses them on the wrong side (`macos`).
+//! refuses them on the wrong side (`macos`). Windows works the same way with
+//! its filtering platform (`windows`).
 
 use std::net::{IpAddr, SocketAddrV4};
 
@@ -13,11 +14,15 @@ pub mod linux;
 pub mod macos;
 #[cfg(any(target_os = "macos", test))]
 pub mod rtmsg;
+#[cfg(windows)]
+pub mod windows;
 
 #[cfg(target_os = "linux")]
 use self::linux as system;
 #[cfg(target_os = "macos")]
 use self::macos as system;
+#[cfg(windows)]
+use self::windows as system;
 
 pub use self::system::{
     add_dynamic, claim_loopback, forget_dynamic, iface_addrs, prepare_socket, set_direct_v6,
@@ -47,9 +52,10 @@ pub struct Direct {
 pub struct Spec {
     pub mode: SplitMode,
     /// The tunnel's interface.
+    #[cfg_attr(windows, allow(dead_code))]
     pub iface: String,
     /// The daemon's own cgroup (Linux), whose traffic is never touched.
-    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub daemon_cgroup: Option<String>,
     /// Send every plain DNS lookup here (the DNS proxy), whichever server it
     /// was meant for.

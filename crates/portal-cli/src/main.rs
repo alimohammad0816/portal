@@ -80,6 +80,7 @@ enum Cmd {
     },
     /// Run a program with split tunneling applied to it (and its children),
     /// e.g. `portal bypass -- firefox -P local`.
+    #[cfg_attr(windows, command(hide = true))]
     Bypass {
         #[arg(trailing_var_arg = true, required = true)]
         command: Vec<String>,
@@ -116,13 +117,18 @@ enum SplitCmd {
 /// Opens a page in the browser.
 const OPEN: &str = if cfg!(target_os = "macos") {
     "open"
+} else if cfg!(windows) {
+    "explorer.exe"
 } else {
     "xdg-open"
 };
 
 /// Said instead of accepting a rule that would do nothing.
-const NO_APPS: &str =
-    "split tunneling by app isn't available on macOS; use domains, IPs or countries";
+const NO_APPS: &str = if cfg!(windows) {
+    "split tunneling by app needs Windows 11 24H2 or later; use domains, IPs or countries"
+} else {
+    "split tunneling by app isn't available on macOS; use domains, IPs or countries"
+};
 
 #[tokio::main]
 async fn main() -> std::process::ExitCode {
@@ -144,10 +150,10 @@ async fn run(cli: Cli) -> Result<()> {
     let conn =
         portal_core::client::connect(cli.session)
             .await
-            .context(if cfg!(target_os = "macos") {
-                "the Portal service isn't running"
-            } else {
+            .context(if cfg!(target_os = "linux") {
                 "connecting to D-Bus"
+            } else {
+                "the Portal service isn't running"
             })?;
     let d = DaemonProxy::new(&conn)
         .await
@@ -335,7 +341,13 @@ async fn run(cli: Cli) -> Result<()> {
             }
             print_split(&st.split);
         }
+        #[cfg(windows)]
+        Cmd::Bypass { .. } => bail!(
+            "Windows can't start a single program outside the VPN; add it with `portal split add` instead"
+        ),
+        #[cfg(unix)]
         Cmd::Bypass { .. } if cfg!(target_os = "macos") => bail!(NO_APPS),
+        #[cfg(unix)]
         Cmd::Bypass { command } => {
             use std::os::unix::process::CommandExt;
             d.split_self().await?;
@@ -640,9 +652,9 @@ fn apply_split(sp: &mut SplitSettings, action: SplitCmd) -> Result<()> {
                     if !sp.countries.contains(&c) {
                         sp.countries.push(c);
                     }
-                } else if it.starts_with('/') && cfg!(target_os = "macos") {
+                } else if PathBuf::from(&it).is_absolute() && !portal_core::split::by_app() {
                     bail!(NO_APPS);
-                } else if it.starts_with('/') {
+                } else if PathBuf::from(&it).is_absolute() {
                     let name = std::path::Path::new(&it)
                         .file_name()
                         .and_then(|n| n.to_str())

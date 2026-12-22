@@ -130,7 +130,8 @@ impl Split {
     /// Open connections still follow rules that have since changed.
     ///
     /// Never the case on macOS: a connection's packets follow the routes as
-    /// they are now, so one that changed sides is reset right away.
+    /// they are now, so one that changed sides is reset right away. Nor on
+    /// Windows, where the firewall stops it.
     pub fn pending(&self) -> bool {
         cfg!(target_os = "linux") && self.mode.is_some() && !self.pending.is_empty()
     }
@@ -292,6 +293,9 @@ impl Split {
                 self.apps = apps;
             }
             self.tracker()?.set_apps(&s.apps);
+            if cfg!(windows) {
+                self.close_removed();
+            }
         }
         Ok(())
     }
@@ -380,6 +384,29 @@ impl Split {
             flows::select(s, &sel)
                 .into_iter()
                 .filter(|x| tunnel.contains(&x.local.0) == exclude)
+                .collect()
+        });
+    }
+
+    /// Close connections to what's no longer listed, which the firewall
+    /// stops on the side they're on.
+    fn close_removed(&mut self) {
+        let targets = std::mem::take(&mut self.pending).targets;
+        if targets.is_empty() {
+            return;
+        }
+        let tunnel = Self::tunnel_addrs();
+        let exclude = self.mode == Some(SplitMode::Exclude);
+        self.close(|s| {
+            let sel = flows::Selection {
+                targets: &targets,
+                apps: None,
+                daemon_cgroup: None,
+                server_ip: self.server_ip,
+            };
+            flows::select(s, &sel)
+                .into_iter()
+                .filter(|x| tunnel.contains(&x.local.0) != exclude)
                 .collect()
         });
     }

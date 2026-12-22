@@ -1,6 +1,7 @@
 //! Kill switch, IPv6 and DNS leak rules. The manager describes what it wants
 //! in a [`Plan`]; the system's own firewall carries it out: nftables on Linux
-//! (`nft`), the packet filter on macOS (`pf`).
+//! (`nft`), the packet filter on macOS (`pf`), the filtering platform on
+//! Windows (`wfp`).
 
 use anyhow::Result;
 use portal_core::SplitMode;
@@ -10,11 +11,15 @@ use tracing::{debug, info, warn};
 pub mod nft;
 #[cfg(any(target_os = "macos", test))]
 pub mod pf;
+#[cfg(any(windows, test))]
+pub mod wfp;
 
 #[cfg(target_os = "linux")]
 use self::nft as system;
 #[cfg(target_os = "macos")]
 use self::pf as system;
+#[cfg(windows)]
+use self::wfp as system;
 
 pub use self::system::{own_cgroup, resolver_cgroup};
 
@@ -45,6 +50,15 @@ pub struct Plan {
     /// the encrypted packets itself, outside the daemon's cgroup, so the
     /// cgroup rule alone would block the tunnel.
     pub server: Option<std::net::IpAddr>,
+    /// Addresses OpenVPN may be connecting to right now, for the same
+    /// reason. Only Windows needs them: elsewhere the kernel takes over
+    /// after the handshake.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub remotes: Vec<std::net::IpAddr>,
+    /// The firewall is always on, so the rules should outlive a restart of
+    /// the computer where the system can keep them (Windows).
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub persistent: bool,
     /// Split tunneling mode while it's running.
     pub split: Option<SplitMode>,
 }

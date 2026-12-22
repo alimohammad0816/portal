@@ -14,6 +14,8 @@ pub enum PackageFormat {
     Arch,
     /// macOS installer package, the only format there.
     Pkg,
+    /// Windows installer, the only format there.
+    Exe,
 }
 
 impl PackageFormat {
@@ -32,6 +34,9 @@ impl PackageFormat {
         if cfg!(target_os = "macos") {
             return Self::Pkg;
         }
+        if cfg!(windows) {
+            return Self::Exe;
+        }
         Self::read(Path::new(FORMAT_FILE)).unwrap_or(Self::Deb)
     }
 
@@ -49,6 +54,7 @@ impl PackageFormat {
             (Self::Rpm, "aarch64") => ".aarch64.rpm",
             (Self::Arch, "x86_64") => "-x86_64.pkg.tar.zst",
             (Self::Pkg, "aarch64") => "-arm64.pkg",
+            (Self::Exe, "x86_64") => "-x64-setup.exe",
             _ => return None,
         })
     }
@@ -60,6 +66,7 @@ impl PackageFormat {
             Self::Rpm => "rpm",
             Self::Arch => "pkg.tar.zst",
             Self::Pkg => "pkg",
+            Self::Exe => "exe",
         }
     }
 }
@@ -120,6 +127,10 @@ mod tests {
             Some("-arm64.pkg")
         );
         assert_eq!(PackageFormat::Pkg.asset_suffix("x86_64"), None);
+        assert_eq!(
+            PackageFormat::Exe.asset_suffix("x86_64"),
+            Some("-x64-setup.exe")
+        );
         assert_eq!(PackageFormat::parse("rpm\n"), Some(PackageFormat::Rpm));
         assert_eq!(PackageFormat::parse("snap"), None);
     }

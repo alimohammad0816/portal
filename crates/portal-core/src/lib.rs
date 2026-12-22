@@ -8,6 +8,8 @@ pub mod model;
 pub mod names;
 pub mod ovpn;
 pub mod package;
+#[cfg(windows)]
+pub mod pipe;
 pub mod proxy;
 pub mod split;
 

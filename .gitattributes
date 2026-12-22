@@ -1,0 +1,6 @@
+# The same bytes everywhere: scripts that run on Linux are checked out on
+# Windows too, and signatures cover files exactly as they are.
+* text=auto eol=lf
+*.png binary
+*.ico binary
+*.icns binary

@@ -106,6 +106,19 @@ pub fn lan_address(tunnel: &str) -> Option<IpAddr> {
         .map(|a| a.ip)
 }
 
+/// This computer's address on the LAN: the private IPv4 of the adapter that
+/// leads to the internet.
+#[cfg(windows)]
+pub fn lan_address(_tunnel: &str) -> Option<IpAddr> {
+    let main = crate::split::net::windows::physical_adapter()?;
+    crate::windows::iphlp::addresses()
+        .ok()?
+        .into_iter()
+        .filter(|a| a.luid == main && a.ip.is_ipv4())
+        .map(|a| a.ip)
+        .find(|ip| is_local(*ip))
+}
+
 /// Connect to `host`, trying each of its addresses in turn: the first one
 /// may be unreachable (IPv6 blocked outside an IPv4-only tunnel, `localhost`
 /// resolving to `::1` first).

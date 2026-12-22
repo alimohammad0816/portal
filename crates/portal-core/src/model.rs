@@ -436,7 +436,7 @@ impl Settings {
             }
         }
         for a in &self.split.apps {
-            if !a.path.starts_with('/') || a.path.contains('\n') {
+            if !std::path::Path::new(&a.path).is_absolute() || a.path.contains('\n') {
                 return Err(format!("`{}` isn't an absolute path.", a.path));
             }
         }

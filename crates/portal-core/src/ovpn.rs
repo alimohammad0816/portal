@@ -71,6 +71,9 @@ const FORBIDDEN: &[&str] = &[
     "ccd-exclusive",
 ];
 
+/// These load a DLL into OpenVPN, which runs as the system.
+const FORBIDDEN_ON_WINDOWS: &[&str] = &["engine", "pkcs11-providers", "providers"];
+
 /// Directives whose first argument is a file. Allowed only as inline blocks.
 const FILE_DIRECTIVES: &[&str] = &[
     "ca",
@@ -301,7 +304,9 @@ fn parse_port(value: &str, line: usize) -> Result<u16, ConfigError> {
 /// lower-cased directive name.
 fn check_safe(words: &[String], line: usize) -> Result<String, ConfigError> {
     let name = words[0].trim_start_matches("--").to_ascii_lowercase();
-    if FORBIDDEN.contains(&name.as_str()) {
+    if FORBIDDEN.contains(&name.as_str())
+        || (cfg!(windows) && FORBIDDEN_ON_WINDOWS.contains(&name.as_str()))
+    {
         return Err(ConfigError::Forbidden {
             directive: name,
             line,
@@ -557,6 +562,42 @@ pub fn strip_proxies(text: &str) -> String {
         }
         out.push_str(raw);
         out.push('\n');
+    }
+    out
+}
+
+/// Options that only mean something to OpenVPN's own Windows programs, or
+/// that set up DNS, which Portal does itself.
+const WINDOWS_DIRECTIVES: &[&str] = &[
+    "allow-nonadmin",
+    "block-outside-dns",
+    "dhcp-option",
+    "dhcp-pre-release",
+    "dhcp-release",
+    "dhcp-renew",
+    "disable-dco",
+    "dns",
+    "ip-win32",
+    "pause-exit",
+    "register-dns",
+    "route-method",
+    "service",
+    "show-net-up",
+    "tap-sleep",
+    "win-sys",
+    "windows-driver",
+];
+
+/// Remove them from a (sanitized) config, for running it on Windows.
+pub fn strip_windows(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for raw in text.lines() {
+        let first = raw.split_whitespace().next().unwrap_or("");
+        let name = first.trim_start_matches("--").to_ascii_lowercase();
+        if !WINDOWS_DIRECTIVES.contains(&name.as_str()) {
+            out.push_str(raw);
+            out.push('\n');
+        }
     }
     out
 }
@@ -917,6 +958,12 @@ mod tests {
                 "{d}"
             );
         }
+    }
+
+    #[test]
+    fn leaves_out_what_windows_would_do_itself() {
+        let cfg = "client\nremote a\nblock-outside-dns\nDHCP-option DNS 1.1.1.1\nroute 10.0.0.0\n";
+        assert_eq!(strip_windows(cfg), "client\nremote a\nroute 10.0.0.0\n");
     }
 
     #[test]

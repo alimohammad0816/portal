@@ -311,7 +311,10 @@ async fn ask_tcp(query: &[u8], target: SocketAddr, side: Side) -> Result<Vec<u8>
     let s = socket(Type::STREAM, Protocol::TCP, &target, side)?;
     match s.connect(&target.into()) {
         Ok(()) => {}
+        #[cfg(unix)]
         Err(e) if e.raw_os_error() == Some(libc::EINPROGRESS) => {}
+        #[cfg(windows)]
+        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
         Err(e) => return Err(e.into()),
     }
     let mut stream = TcpStream::from_std(std::net::TcpStream::from(s))?;

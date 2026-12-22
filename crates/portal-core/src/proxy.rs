@@ -2,6 +2,13 @@
 
 use zbus::proxy;
 
+/// A package on its way to the daemon: an open file, or on Windows, whose
+/// pipes can't carry those, its contents.
+#[cfg(unix)]
+pub type Package<'a> = zbus::zvariant::Fd<'a>;
+#[cfg(windows)]
+pub type Package<'a> = &'a [u8];
+
 /// Typed client for `io.github.alimohammad0816.Portal.Daemon1`.
 ///
 /// Payloads are JSON: `list_profiles` returns `[Profile]`, `import_profile`
@@ -62,14 +69,9 @@ pub trait Daemon {
     /// Version of the running daemon (the installed package version).
     fn version(&self) -> zbus::Result<String>;
 
-    /// Install a release `.deb`, passed as an open file, with its minisign
-    /// signature. Returns the version being installed. The daemon restarts
+    /// Install a release package with its minisign signature. Returns the version being installed. The daemon restarts
     /// when the install finishes.
-    fn install_update(
-        &self,
-        package: zbus::zvariant::Fd<'_>,
-        signature: &str,
-    ) -> zbus::Result<String>;
+    fn install_update(&self, package: Package<'_>, signature: &str) -> zbus::Result<String>;
 
     #[zbus(signal)]
     fn status_changed(&self, status: String) -> zbus::Result<()>;

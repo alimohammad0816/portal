@@ -179,6 +179,22 @@ pub fn migrate_hosts_v1(hosts: &[String]) -> Vec<String> {
     out
 }
 
+/// Which Windows this is: 19045 is Windows 10 22H2, 22000 the first Windows
+/// 11, and 26100 its 24H2.
+#[cfg(windows)]
+pub fn windows_build() -> u32 {
+    windows_version::OsVersion::current().build
+}
+
+/// Whether this computer can split traffic by app. macOS only lets
+/// developers with a paid account do it, and Windows since 11 24H2.
+pub fn by_app() -> bool {
+    #[cfg(windows)]
+    return windows_build() >= 26100;
+    #[cfg(not(windows))]
+    cfg!(target_os = "linux")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

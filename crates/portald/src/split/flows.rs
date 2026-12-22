@@ -138,6 +138,24 @@ pub fn established() -> Result<Vec<Sock>> {
     Ok(Vec::new())
 }
 
+/// Open TCP connections, apart from the daemon's own.
+#[cfg(windows)]
+pub fn established() -> Result<Vec<Sock>> {
+    let own = std::process::id();
+    Ok(crate::windows::iphlp::connections()?
+        .into_iter()
+        .filter(|c| c.pid != own)
+        .enumerate()
+        .map(|(i, c)| Sock {
+            udp: false,
+            local: (c.local.ip(), c.local.port()),
+            peer: (c.peer.ip(), c.peer.port()),
+            inode: i as u64,
+            cgroup: String::new(),
+        })
+        .collect())
+}
+
 /// Socket inodes held by the processes in `cgroup` (relative to the
 /// cgroup root).
 pub fn cgroup_socket_inodes(root: &Path, cgroup: &str) -> HashSet<u64> {
@@ -231,6 +249,21 @@ pub fn kill(_socks: &[Sock]) -> Result<()> {
     Ok(())
 }
 
+/// Close the sockets; their apps see a reset and reconnect. Windows can only
+/// do this for IPv4. The filtering platform stops the others, whose apps
+/// notice after a moment.
+#[cfg(windows)]
+pub fn kill(socks: &[Sock]) -> Result<()> {
+    for s in socks {
+        if let (IpAddr::V4(local), IpAddr::V4(peer)) = (s.local.0, s.peer.0)
+            && let Err(e) = crate::windows::iphlp::close((local, s.local.1), (peer, s.peer.1))
+        {
+            tracing::debug!("{e:#}");
+        }
+    }
+    Ok(())
+}
+
 /// Close the sockets; their apps see a reset and reconnect.
 #[cfg(target_os = "linux")]
 pub fn kill(socks: &[Sock]) -> Result<()> {
@@ -248,7 +281,7 @@ pub fn kill(socks: &[Sock]) -> Result<()> {
 }
 
 /// Make the next lookups go through the split DNS proxy again.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 pub fn flush_dns_cache() {
     crate::dns::flush_cache();
 }

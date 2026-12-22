@@ -15,12 +15,19 @@ pub const ACTION_MANAGE_PROFILES: &str = "io.github.alimohammad0816.Portal.manag
 /// polkit action for changing firewall and DNS settings.
 pub const ACTION_SETTINGS: &str = "io.github.alimohammad0816.Portal.change-settings";
 /// Name of the tunnel interface the daemon creates.
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", windows)))]
 pub const TUNNEL_IFACE: &str = "portal0";
 /// Name of the tunnel interface the daemon creates. macOS only knows
 /// numbered ones; it hands out low numbers to its own.
 #[cfg(target_os = "macos")]
 pub const TUNNEL_IFACE: &str = "utun147";
+/// Name of the network adapter the installer makes for the tunnel. It uses
+/// OpenVPN's fast kernel driver (DCO).
+#[cfg(windows)]
+pub const TUNNEL_IFACE: &str = "Portal";
+/// A second one with the older TAP driver, for profiles DCO can't serve.
+#[cfg(windows)]
+pub const TAP_IFACE: &str = "Portal TAP";
 /// polkit action for installing a signed app update.
 pub const ACTION_UPDATE: &str = "io.github.alimohammad0816.Portal.update";
 
@@ -35,3 +42,10 @@ pub const SOCKET_PATH: &str = "/var/run/portald.sock";
 /// write to it or to the folders above.
 #[cfg(target_os = "macos")]
 pub const HELPER_DIR: &str = "/Library/PrivilegedHelperTools/io.github.alimohammad0816.Portal";
+
+/// Where the daemon listens on Windows, which has no system bus.
+#[cfg(windows)]
+pub const PIPE_NAME: &str = r"\\.\pipe\io.github.alimohammad0816.Portal";
+/// Name of the Windows service.
+#[cfg(windows)]
+pub const SERVICE_NAME: &str = "portald";
