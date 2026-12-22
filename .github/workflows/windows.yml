@@ -99,6 +99,11 @@ jobs:
           pwsh -File packaging/ci/windows-test.ps1 out/portal-*-x64-setup.exe > use.log 2>&1 || code=$?
           packaging/ci/annotate.sh "Use on ${{ matrix.os }}" sh -c "cat use.log; exit $code"
 
+      - name: How far it got
+        if: cancelled()
+        shell: bash
+        run: packaging/ci/annotate.sh "Until it was cancelled" sh -c 'cat "$RUNNER_TEMP"/portal-test/*.txt; exit 1'
+
       - name: Picture of main (temporary)
         if: always()
         shell: bash
