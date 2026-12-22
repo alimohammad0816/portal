@@ -75,14 +75,15 @@ jobs:
           if-no-files-found: error
 
   use:
-    name: Use on ${{ matrix.os }}
+    name: Use on ${{ matrix.os }} (${{ matrix.part }})
     needs: package
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
+    timeout-minutes: 10
     strategy:
       fail-fast: false
       matrix:
         os: [windows-2025, windows-2022]
+        part: [1, 2, 3, 4]
     steps:
       - uses: actions/checkout@v5
 
@@ -96,7 +97,7 @@ jobs:
         # By way of a file: what a test starts could hold on to a pipe.
         run: |
           code=0
-          pwsh -File packaging/ci/windows-test.ps1 out/portal-*-x64-setup.exe > use.log 2>&1 || code=$?
+          pwsh -File packaging/ci/windows-test.ps1 out/portal-*-x64-setup.exe -Part ${{ matrix.part }} > use.log 2>&1 || code=$?
           packaging/ci/annotate.sh "Use on ${{ matrix.os }}" sh -c "cat use.log; exit $code"
 
       - name: How far it got

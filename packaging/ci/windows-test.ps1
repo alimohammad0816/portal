@@ -5,8 +5,9 @@
 #
 #   packaging/ci/windows-test.ps1 portal-x.y.z-x64-setup.exe
 #
-# To find where something goes wrong, -Until stops before that section.
-param([Parameter(Mandatory)][string]$Setup, [string]$Until, [switch]$Really)
+# GitHub gives up on a runner that's behind the VPN for long, so CI does
+# each -Part on a PC of its own. Without it, all of them run.
+param([Parameter(Mandatory)][string]$Setup, [int]$Part, [switch]$Really)
 $ProgressPreference = 'SilentlyContinue'
 $PSNativeCommandUseErrorActionPreference = $false
 $Setup = (Resolve-Path $Setup).Path
@@ -18,10 +19,10 @@ New-Item -ItemType Directory -Force $work | Out-Null
 # A test that got stuck could leave the PC without internet, and GitHub
 # without an answer. So another PowerShell does the work, for so long.
 if (-not $Really) {
-  $p = Start-Process pwsh "-NoProfile -File `"$PSCommandPath`" `"$Setup`" -Until `"$Until`" -Really" -PassThru -WindowStyle Hidden `
+  $p = Start-Process pwsh "-NoProfile -File `"$PSCommandPath`" `"$Setup`" -Part $Part -Really" -PassThru -WindowStyle Hidden `
     -RedirectStandardOutput "$work\out.txt" -RedirectStandardError "$work\err.txt"
   $null = $p.Handle
-  $code = if ($p.WaitForExit([int]($env:LIMIT ?? 9) * 60000)) { $p.ExitCode } else {
+  $code = if ($p.WaitForExit($(if ($Part) { 5 } else { 15 }) * 60000)) { $p.ExitCode } else {
     $state = & {
       '--- stuck; the state at that point'
       Get-Process portal, portald, openvpn, tapctl, pnputil, curl, wsl, portal-desktop, *setup* -ErrorAction SilentlyContinue | ForEach-Object { "$($_.Id) $($_.Name) since $($_.StartTime.ToString('T')) $($_.CommandLine)" }
@@ -57,13 +58,13 @@ function Check($name, [scriptblock]$test) {
   else {
     $script:failed += $name
     "FAIL  {0} ({1:n1}s)" -f $name, $took
-    $script:trace | Select-Object -Last 4 | ForEach-Object { "      $_" }
+    $script:trace | Select-Object -Last $(if ($name -like 'test server*') { 14 } else { 4 }) | ForEach-Object { "      $_" }
   }
 }
 function Section($name) {
-  if ($name -eq $Until) { "stopped here, before: $name"; "$passed passed"; $failed | ForEach-Object { "failed: $_" }; exit [int][bool]$failed }
   "--- {0} [{1:n0}s]" -f $name, ((Get-Date) - $start).TotalSeconds
 }
+function Doing($number) { -not $Part -or $Part -eq $number }
 function Trace($line) { $script:trace += "$line" }
 # Try again until it holds or the seconds are over.
 function Within($seconds, [scriptblock]$test) {
@@ -138,7 +139,7 @@ $address, $flags = if ($wsl -eq 2) { '""', 'local' } else { $me, '""' }
 wsl -d vpn -- sh -c "sh $(Linux "$PSScriptRoot\windows-server.sh") $address $flags $(Linux $work)" 2>&1 | Out-String | Write-Host
 function ServerUp {
   $script:server = Start-Process wsl -PassThru -WindowStyle Hidden -RedirectStandardOutput "$work\server.log" `
-    -ArgumentList '-d', 'vpn', '--cd', '/srv/vpn', '--', 'openvpn', '--config', 'server.conf'
+    -RedirectStandardError "$work\server-errors.log" -ArgumentList '-d', 'vpn', '--cd', '/srv/vpn', '--', 'openvpn', '--config', 'server.conf'
   Within 15 { (Get-Content "$work\server.log" -Raw -ErrorAction SilentlyContinue) -match 'Initialization Sequence Completed' }
 }
 function ServerDown { wsl -d vpn -- pkill openvpn; Within 5 { $server.HasExited } | Out-Null }
@@ -148,7 +149,13 @@ function Seen($ip) {
   Trace "seen in the tunnel: $line"
   [bool]$line
 }
-Check 'test server starts' { ServerUp; Trace (Get-Content "$work\server.log" -Tail 3) }
+Check 'test server starts' {
+  if (ServerUp) { return $true }
+  Get-Content "$work\server.log", "$work\server-errors.log" -Tail 12 -ErrorAction SilentlyContinue | ForEach-Object { Trace $_ }
+  Trace "exited: $($server.HasExited) $($server.ExitCode); $(wsl -d vpn -- ps -o pid,args 2>&1 | Out-String)"
+  $false
+}
+if ($failed) { 'Nothing to connect to.'; exit 1 }
 $routesBefore = Table
 $pathBefore = [Environment]::GetEnvironmentVariable('Path', 'Machine')
 $driversBefore = (pnputil /enum-drivers | Select-String 'ovpn-dco|oemvista').Count
@@ -193,13 +200,21 @@ function FullTunnel {
   Check 'a named site is reached through the tunnel' { Tunneled http://some.example.com/ }
   Check 'IPv6 too' { Tunneled 'http://[2a01::5]/' }
 }
-Section 'full tunnel'
 Check 'imports a profile' { (Portal import "$work\Test.ovpn") -and (Portal import "$work\Old.ovpn") }
+
+if (Doing 1) {
+Section 'full tunnel'
 Check 'connects' { Portal connect Test }
 Check 'uses data channel offload' { (Up 'Portal') -and -not (Up 'Portal TAP') }
 FullTunnel
 Check 'a socket bound to the network is refused' { (Fetch http://1.0.0.1/ curl.exe @('--interface', $me)) -notin 'direct', 'tunnel' }
-Check 'other DNS servers get nothing' { -not (Resolve-DnsName example.com -Server 168.63.129.16 -QuickTimeout -DnsOnly -ErrorAction SilentlyContinue) }
+# This server has a route of its own on GitHub's network.
+Check 'the network''s DNS server gets nothing' {
+  $a = Resolve-DnsName www.example.com -Type A -Server 168.63.129.16 -QuickTimeout -DnsOnly -ErrorAction SilentlyContinue
+  Trace "answer: $($a.IPAddress -join ' ')"
+  Trace (Find-NetRoute -RemoteIPAddress 168.63.129.16 | Out-String)
+  -not ($a.IPAddress | Where-Object { $_ -notlike '198.18.*' })
+}
 Check 'status shows the tunnel address' { (Portal status) -and $said -match 'ip 10\.8\.0\.' }
 
 Section 'service crash'
@@ -218,6 +233,13 @@ Check 'refuses the internet meanwhile' { Refused http://1.0.0.1/ }
 $null = ServerUp
 Check 'reconnects by itself' { Within 40 { StateIs connected } }
 Check 'works after reconnecting' { Within 10 { Tunneled http://1.0.0.1/ } }
+$null = Portal disconnect
+}
+
+$app = "$work\other-curl.exe"
+Copy-Item "$env:SystemRoot\System32\curl.exe" $app
+if (Doing 2) {
+$null = Portal connect Test
 
 Section 'split: everything but the listed'
 Check 'takes rules' { Portal split add 1.1.1.1 2a01::/16 example.net '*.wikipedia.org' country:IR }
@@ -239,8 +261,6 @@ Check 'the route comes back' { Within 40 { Direct http://1.1.1.1/ } }
 Check 'none of it was in the tunnel' { -not (Seen 1.1.1.1) -and -not (Seen 2a01::5) }
 $null = Portal split remove country:IR
 Check 'a removed country''s routes go' { Within 20 { (Routes) -lt 100 } }
-$app = "$work\other-curl.exe"
-Copy-Item "$env:SystemRoot\System32\curl.exe" $app
 if ($byApp) {
   Check 'takes an app' { Portal split add $app }
   Check 'the app goes directly' { Within 10 { Direct http://1.0.0.1/ $app } }
@@ -250,6 +270,9 @@ if ($byApp) {
   Check 'refuses app rules' { -not (Portal split add $app) }
 }
 
+$null = Portal disconnect
+}
+
 function OnlyListed {
   Check 'listed address uses the tunnel' { Within 10 { Tunneled http://1.1.1.1/ } }
   Check 'listed name uses the tunnel' { Within 5 { Tunneled http://example.net/ } }
@@ -257,9 +280,11 @@ function OnlyListed {
   Check 'the rest goes directly' { Direct http://1.0.0.1/ }
   Check 'other names too' { Direct http://example.org/ }
 }
+if (Doing 3) {
 Section 'split: only the listed'
+$null = Portal split add 1.1.1.1 2a01::/16 example.net '*.wikipedia.org'
+$null = Portal split on
 $null = Portal split mode include
-$null = Portal disconnect
 Check 'connects in this mode' { Portal connect Test }
 OnlyListed
 if ($byApp) {
@@ -281,7 +306,12 @@ $null = Portal split on
 Check 'listed address goes directly' { Within 15 { Direct http://1.1.1.1/ } }
 $null = Portal split off
 
+$null = Portal disconnect
+}
+
+if (Doing 4) {
 Section 'after disconnecting'
+$null = Portal connect Test
 Check 'disconnects' { Portal disconnect }
 Check 'is disconnected' { Within 10 { StateIs disconnected } }
 Check 'no rules are left' { $n = (Rules); $f = @(Filters).Count; Trace "$n DNS, $f firewall"; $n -eq 0 -and $f -eq 0 }
@@ -363,16 +393,20 @@ $null = Portal disconnect
 $null = Portal settings firewall=auto
 Check 'can be lifted' { Within 5 { Direct http://1.0.0.1/ } }
 
-Section 'install over, then remove'
+Section 'install over'
 $null = Portal connect Test
 Check 'installs over a running connection' { (Run $Setup '/S') -eq 0 }
 Check 'service answers again' { Within 20 { Portal status } }
 Check 'keeps profiles' { (Portal list) -and $said -match 'Test' }
+$null = Portal disconnect
+}
+
+Section 'remove'
 Copy-Item "$dir\data\portald.log" "$work\portald.log"
 cmdkey /generic:io.github.alimohammad0816.Portal:test /user:test /pass:test | Out-Null
 Check 'uninstalls' { Trace (Run "$dir\uninstall.exe" ('/S', '/PURGE')); Within 60 { -not (Test-Path $dir) }; Trace (Get-ChildItem $dir -Recurse -ErrorAction SilentlyContinue); Trace (Get-Content "$env:TEMP\portal-uninstall.log" -ErrorAction SilentlyContinue); -not (Test-Path $dir) }
 Check 'no service is left' { -not (Get-Service portald -ErrorAction SilentlyContinue) }
-Check 'no app is left' { $gui.HasExited -and -not (Get-ItemProperty $run).Portal -and -not (Test-Path "$env:APPDATA\io.github.alimohammad0816.Portal") -and -not (Test-Path "$env:LOCALAPPDATA\io.github.alimohammad0816.Portal") }
+Check 'no app is left' { -not (Get-Process portal-desktop -ErrorAction SilentlyContinue) -and -not (Get-ItemProperty $run).Portal -and -not (Test-Path "$env:APPDATA\io.github.alimohammad0816.Portal") -and -not (Test-Path "$env:LOCALAPPDATA\io.github.alimohammad0816.Portal") }
 Check 'no passwords are left' { -not (cmdkey /list | Select-String 'alimohammad0816') }
 Check 'no adapters are left' { -not (Get-NetAdapter Portal* -IncludeHidden -ErrorAction SilentlyContinue) }
 Check 'no drivers are left' { (pnputil /enum-drivers | Select-String 'ovpn-dco|oemvista').Count -eq $driversBefore }
