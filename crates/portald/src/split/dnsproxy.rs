@@ -273,16 +273,16 @@ fn hidden(cfg: &ProxyConfig, name: Option<&str>, qtype: Option<u16>) -> bool {
 }
 
 /// The proxy of the last connection may take a moment to let go of the port.
-fn bind_udp(addr: SocketAddr) -> std::io::Result<std::net::UdpSocket> {
+fn bind<T>(open: impl Fn() -> std::io::Result<T>) -> std::io::Result<T> {
     for _ in 0..20 {
-        match std::net::UdpSocket::bind(addr) {
+        match open() {
             Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
                 std::thread::sleep(Duration::from_millis(25));
             }
             r => return r,
         }
     }
-    std::net::UdpSocket::bind(addr)
+    open()
 }
 
 fn socket(kind: Type, proto: Protocol, target: &SocketAddr, side: Side) -> Result<Socket> {
@@ -421,11 +421,12 @@ impl Proxy {
         sink: Sink,
         learned: SharedLearned,
     ) -> Result<Proxy> {
-        let std_udp = bind_udp(addr).with_context(|| format!("binding {addr}/udp"))?;
+        let std_udp = bind(|| std::net::UdpSocket::bind(addr))
+            .with_context(|| format!("binding {addr}/udp"))?;
         std_udp.set_nonblocking(true)?;
         let addr = std_udp.local_addr()?;
-        let std_tcp =
-            std::net::TcpListener::bind(addr).with_context(|| format!("binding {addr}/tcp"))?;
+        let std_tcp = bind(|| std::net::TcpListener::bind(addr))
+            .with_context(|| format!("binding {addr}/tcp"))?;
         std_tcp.set_nonblocking(true)?;
         let udp = Arc::new(UdpSocket::from_std(std_udp)?);
         let tcp = TcpListener::from_std(std_tcp)?;
