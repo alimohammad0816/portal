@@ -62,11 +62,24 @@ pub fn remember_servers(dir: &Path, ips: &[std::net::IpAddr]) {
     }
 }
 
-/// Before connecting: have the tunnel's adapters work as soon as it's up.
+/// Have the tunnel's adapters work as soon as they're connected. Called
+/// when they're made and before each connection, since Windows forgets some
+/// of it.
 pub fn ready_adapters() {
     for luid in crate::split::net::windows::tunnel_luids() {
         if let Err(e) = iphlp::trust_addresses(luid) {
             tracing::warn!("{e:#}");
+        }
+    }
+    // Windows would announce the computer's name over NetBIOS, and OpenVPN
+    // wait three seconds for that. This counts from the next time the
+    // adapter is connected.
+    if let Some(guid) = iphlp::luid_of(portal_core::names::TUNNEL_IFACE).and_then(iphlp::guid_of) {
+        let key =
+            format!(r"SYSTEM\CurrentControlSet\Services\NetBT\Parameters\Interfaces\Tcpip_{guid}");
+        let off = registry::create(&key).and_then(|k| k.set_number("NetbiosOptions", 2));
+        if let Err(e) = off {
+            tracing::warn!("turning NetBIOS off: {e:#}");
         }
     }
 }

@@ -604,7 +604,7 @@ impl Commands {
     }
 
     /// The next command to send, if it may be sent already.
-    fn to_send(&mut self) -> Option<String> {
+    fn next_ready(&mut self) -> Option<String> {
         if self.sent.is_some() {
             return None;
         }
@@ -696,7 +696,7 @@ async fn run_management(
     let deadline = tokio::time::sleep(Duration::from_secs(86_400));
     tokio::pin!(deadline);
     loop {
-        while let Some(cmd) = commands.to_send() {
+        while let Some(cmd) = commands.next_ready() {
             wr.write_all(cmd.as_bytes()).await?;
             unanswered
                 .as_mut()
@@ -1160,12 +1160,12 @@ mod tests {
         let mut c = Commands::new(true);
         c.queue
             .extend(["hold release\n", "username \"Auth\" \"x\"\n"].map(String::from));
-        assert_eq!(c.to_send().as_deref(), Some("hold release\n"));
-        assert_eq!(c.to_send(), None, "not confirmed yet");
+        assert_eq!(c.next_ready().as_deref(), Some("hold release\n"));
+        assert_eq!(c.next_ready(), None, "not confirmed yet");
         c.read(">STATE:1,WAIT,,,");
         assert_eq!(c.again().as_deref(), Some("hold release\n"));
         c.read("SUCCESS: hold release succeeded");
-        assert!(c.to_send().unwrap().starts_with("username"));
+        assert!(c.next_ready().unwrap().starts_with("username"));
         // A name isn't sent twice, and without an answer it goes on.
         for _ in 0..4 {
             assert_eq!(c.again().as_deref(), Some("pid\n"));
@@ -1176,7 +1176,7 @@ mod tests {
         let mut c = Commands::new(false);
         c.queue.extend(["a", "b"].map(String::from));
         assert_eq!(
-            (c.to_send(), c.to_send()),
+            (c.next_ready(), c.next_ready()),
             (Some("a".into()), Some("b".into()))
         );
     }

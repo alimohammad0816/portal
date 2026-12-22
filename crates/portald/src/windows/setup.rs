@@ -298,6 +298,7 @@ fn adapters() -> Result<()> {
                 .with_context(|| format!("making the network adapter {name}"))?;
         }
     }
+    super::ready_adapters();
     Ok(())
 }
 

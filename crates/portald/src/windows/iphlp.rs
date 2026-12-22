@@ -70,6 +70,21 @@ pub fn index_of(luid: u64) -> Option<u32> {
     (unsafe { ConvertInterfaceLuidToIndex(&luid, &mut index) } == 0).then_some(index)
 }
 
+/// The adapter's id in the registry, in braces.
+pub fn guid_of(luid: u64) -> Option<String> {
+    let luid = NET_LUID_LH { Value: luid };
+    // SAFETY: plain out parameter.
+    let g = unsafe {
+        let mut guid: windows_sys::core::GUID = std::mem::zeroed();
+        (ConvertInterfaceLuidToGuid(&luid, &mut guid) == 0).then_some(guid)?
+    };
+    let d = g.data4;
+    Some(format!(
+        "{{{:08X}-{:04X}-{:04X}-{:02X}{:02X}-{:02X}{:02X}{:02X}{:02X}{:02X}{:02X}}}",
+        g.data1, g.data2, g.data3, d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7]
+    ))
+}
+
 pub fn is_up(luid: u64) -> bool {
     // SAFETY: a plain structure; the LUID says which adapter.
     unsafe {

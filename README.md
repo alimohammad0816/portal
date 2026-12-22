@@ -445,7 +445,9 @@ Windows parts are in `crates/portald/src/windows`, `wfp.rs` and `nrpt.rs`:
   administrators can open.
 - **Adapters**: `Portal`, for OpenVPN's data channel offload, and `Portal
   TAP`, for profiles and servers that can't use it. OpenVPN runs in a job
-  that ends with the service, and routes it left behind are removed.
+  that ends with the service, and routes it left behind are removed. On
+  `Portal`, NetBIOS and the check for duplicate addresses are off: each
+  would hold a new connection up for three seconds.
 - **Firewall**: a sublayer of the Windows Filtering Platform with the same
   rules as on Linux. If the service crashes, the rules stay until it is
   back, a second later; those of Always on mode also survive a restart of
