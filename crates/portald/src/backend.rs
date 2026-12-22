@@ -116,10 +116,10 @@ impl SessionHandle {
 
 pub type EventTx = mpsc::UnboundedSender<(u64, Event)>;
 
-/// OpenVPN confirms a command at once, unless it missed it or is busy.
-const COMMAND_TIMEOUT: Duration = Duration::from_millis(200);
+/// OpenVPN confirms a command at once, unless it's busy.
+const COMMAND_TIMEOUT: Duration = Duration::from_secs(1);
 /// How often it's reminded, before the next command goes out regardless.
-const COMMAND_TRIES: u32 = 25;
+const COMMAND_TRIES: u32 = 5;
 /// How long OpenVPN gets to act on a management `signal SIGTERM`.
 const STOP_GRACE: Duration = Duration::from_secs(3);
 /// And then on a real SIGTERM, before it's killed.
@@ -586,14 +586,17 @@ async fn remote_addresses(text: &str) -> Vec<std::net::IpAddr> {
     out
 }
 
-/// Commands for OpenVPN, one at a time: on Windows it sometimes misses one
-/// that comes close behind another, and a connection whose `hold release`
-/// is lost waits forever.
+/// Commands for OpenVPN. On Windows it throws away what it was about to say
+/// when a command arrives just then: a prompt for a password, or that it
+/// holds, and then it waits forever. So there nothing is sent before it says
+/// that it holds, and each command only after it confirmed the one before.
 struct Commands {
     queue: VecDeque<String>,
     /// The one that OpenVPN hasn't confirmed yet, and how often it was sent.
     sent: Option<(String, u32)>,
     one_by_one: bool,
+    /// OpenVPN hasn't said yet that it holds.
+    early: bool,
 }
 
 impl Commands {
@@ -602,12 +605,13 @@ impl Commands {
             queue: VecDeque::new(),
             sent: None,
             one_by_one,
+            early: one_by_one,
         }
     }
 
     /// The next command to send, if it may be sent already.
     fn next_ready(&mut self) -> Option<String> {
-        if self.sent.is_some() {
+        if self.early || self.sent.is_some() {
             return None;
         }
         let cmd = self.queue.pop_front()?;
@@ -620,6 +624,8 @@ impl Commands {
     fn read(&mut self, line: &str) {
         if line.starts_with("SUCCESS:") || line.starts_with("ERROR:") {
             self.sent = None;
+        } else if line.starts_with(">HOLD:") {
+            self.early = false;
         }
     }
 
@@ -683,8 +689,12 @@ async fn run_management(
     let mut lines = BufReader::new(rd).lines();
 
     let mut commands = Commands::new(cfg!(windows));
-    for cmd in ["state on\n", "bytecount 1\n", "hold release\n"] {
+    for cmd in ["state on\n", "bytecount 1\n"] {
         commands.queue.push_back(cmd.into());
+    }
+    // Its word that it holds is answered with the release.
+    if cfg!(unix) {
+        commands.queue.push_back("hold release\n".into());
     }
     let unanswered = tokio::time::sleep(COMMAND_TIMEOUT);
     tokio::pin!(unanswered);
@@ -1161,6 +1171,8 @@ mod tests {
         let mut c = Commands::new(true);
         c.queue
             .extend(["hold release\n", "username \"Auth\" \"x\"\n"].map(String::from));
+        assert_eq!(c.next_ready(), None, "it hasn't spoken yet");
+        c.read(">HOLD:Waiting for hold release:0");
         assert_eq!(c.next_ready().as_deref(), Some("hold release\n"));
         assert_eq!(c.next_ready(), None, "not confirmed yet");
         c.read(">STATE:1,WAIT,,,");
