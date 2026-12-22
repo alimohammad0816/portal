@@ -117,7 +117,7 @@ function Up($name) { (Get-NetAdapter $name -ErrorAction SilentlyContinue).Status
 function Routes { (Get-NetRoute -PolicyStore ActiveStore | Where-Object { $_.RouteMetric -eq 5470 }).Count }
 function Table { Get-NetRoute -PolicyStore ActiveStore | Where-Object DestinationPrefix -NotMatch '^(ff|224|255|fe80)' | ForEach-Object { "$($_.DestinationPrefix) $($_.NextHop) $($_.InterfaceAlias)" } | Sort-Object }
 # By their provider: a rule in Windows Firewall is called Portal too.
-function Filters { netsh wfp show filters file=- verbose=on 2>&1 | Select-String -SimpleMatch '<providerKey>{5b7a2b1e-7d2c-4a51-9d57-70f7a1005470}</providerKey>' }
+function Filters($before = 0, $after = 0) { netsh wfp show filters file=- verbose=on 2>&1 | Select-String -SimpleMatch '<providerKey>{5b7a2b1e-7d2c-4a51-9d57-70f7a1005470}</providerKey>' -Context $before, $after }
 # Ask a DNS server oneself, like programs that don't use the system's
 # resolver: the address it gave, or 'nothing'.
 function Lookup($name, $server) {
@@ -336,14 +336,17 @@ Section 'after disconnecting'
 $null = Portal connect Test
 Check 'disconnects' { Portal disconnect }
 Check 'is disconnected' { Within 10 { StateIs disconnected } }
-Check 'no rules are left' { $n = (Rules); $f = @(Filters).Count; Trace "$n DNS, $f firewall"; $n -eq 0 -and $f -eq 0 }
+Check 'no rules are left' { $n = (Rules); $f = @(Filters).Count; Trace "$n DNS, $f firewall"; if ($f) { Trace (((Filters 25 40)[0].Context | ForEach-Object { $_.PreContext + $_.PostContext }) -replace '\s+', '' -join ' ') }; $n -eq 0 -and $f -eq 0 }
 Check 'routes are as before' { Same $routesBefore (Table) }
 Check 'DNS is as before' { Within 5 { Real 'www.example.org' } }
 Check 'the internet works' { Direct http://1.0.0.1/ }
 
 Section 'the app'
 # Its window is a web page that can be asked and clicked from here.
-$env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = '--remote-debugging-port=9223'
+# As a policy, since the variable for this is ignored for administrators.
+$policy = 'HKLM:\SOFTWARE\Policies\Microsoft\Edge\WebView2\AdditionalBrowserArguments'
+$null = New-Item $policy -Force
+Set-ItemProperty $policy 'portal-desktop.exe' '--remote-debugging-port=9223'
 function Ask($method, $params) {
   if (-not $page) { throw 'no window' }
   $script:asked++
@@ -380,13 +383,14 @@ Check 'opens' {
   }
   $gui.Refresh()
   Trace "window '$($gui.MainWindowTitle)', exited: $($gui.HasExited)"
+  if (-not $ok) { Get-Process msedgewebview2 -ErrorAction SilentlyContinue | Where-Object CommandLine -NotLike '*--type=*' | ForEach-Object { Trace $_.CommandLine } }
   $ok -and $gui.MainWindowTitle -eq 'Portal'
 }
 Check 'lists the profiles' { Within 15 { (Shows 'Old') -and (Shows 'Not connected') } }
 Check 'its button connects' { (Press 'Connect') -and (Within 20 { StateIs connected }) }
 Check 'shows it' { Within 5 { (Shows 'Connected') -and (Shows '10.8.0.') } }
 function Picture($name) {
-  $data = (Ask 'Page.captureScreenshot' @{ format = 'webp'; quality = 40 }).data
+  $data = try { (Ask 'Page.captureScreenshot' @{ format = 'webp'; quality = 40 }).data } catch { $null }
   if ($data) { [IO.File]::WriteAllBytes("$work\$name.webp", [Convert]::FromBase64String($data)) }
 }
 Picture main
