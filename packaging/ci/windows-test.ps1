@@ -225,22 +225,36 @@ function FullTunnel {
   Check 'IPv6 too' { Tunneled 'http://[2a01::5]/' }
 }
 Check 'imports a profile' { (Portal import "$work\Test.ovpn") -and (Portal import "$work\Old.ovpn") }
+# OpenVPN's log with the time of each line, to see what takes long.
+function Slowest([scriptblock]$what) {
+  $how = [Diagnostics.ProcessStartInfo]::new($cli)
+  $how.RedirectStandardOutput = $true
+  'log', '--follow' | ForEach-Object { $how.ArgumentList.Add($_) }
+  $p = [Diagnostics.Process]::Start($how)
+  $reader = Start-ThreadJob { param($p) while ($null -ne ($l = $p.StandardOutput.ReadLine())) { [pscustomobject]@{ at = Get-Date; line = $l } } } -ArgumentList $p
+  Start-Sleep 1
+  & $what
+  Start-Sleep 1
+  $p.Kill()
+  $lines = @($reader | Wait-Job -Timeout 5 | Receive-Job)
+  for ($i = 1; $i -lt $lines.Count; $i++) {
+    $gap = ($lines[$i].at - $lines[$i - 1].at).TotalSeconds
+    if ($gap -gt 0.15) { Trace ("{0:n2}s between: {1}  ||  {2}" -f $gap, $lines[$i - 1].line, $lines[$i].line) }
+  }
+}
 Check 'connects at once, every time' {
-  $good = $true
-  foreach ($i in 1..10) {
+  $times = foreach ($i in 1..10) {
     $from = Get-Date
-    $ok = Portal connect Test
-    $took = ((Get-Date) - $from).TotalSeconds
-    if (-not $ok -or $took -gt 3) {
-      $good = $false
-      Trace ("try {0} took {1:n1}s" -f $i, $took)
-      $null = Portal log
-      $said.Split("`n") | Select-Object -Last 22 | ForEach-Object { Trace $_ }
-      break
-    }
+    if (-not (Portal connect Test)) { $null = Portal log; $said.Split("`n") | Select-Object -Last 22 | ForEach-Object { Trace $_ }; return $false }
+    ((Get-Date) - $from).TotalSeconds
     $null = Portal disconnect
   }
-  $good
+  if (($times | Measure-Object -Maximum).Maximum -lt 2) { return $true }
+  Slowest { $null = Portal connect Test }
+  Trace (Get-NetIPInterface -InterfaceAlias Portal | ForEach-Object { "$($_.AddressFamily) DAD $($_.DadTransmits) $($_.DadRetransmitTimeMs)" })
+  $null = Portal disconnect
+  Trace (($times | ForEach-Object { '{0:n1}s' -f $_ }) -join ' ')
+  $false
 }
 $null = Portal disconnect
 
@@ -394,6 +408,7 @@ function Js($code) {
 }
 function Shows($text) { Js "document.body.innerText.includes('$text')" }
 function Press($label) { Js "(b => { b?.click(); return !!b })([...document.querySelectorAll('button')].find(b => b.innerText.trim() === '$label' || b.ariaLabel === '$label'))" }
+Add-Type -Namespace Win -Name User -MemberDefinition '[DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);'
 Check 'opens' {
   $script:gui = Start-Process "$dir\portal-desktop.exe" -PassThru
   $ok = Within 40 {
@@ -407,7 +422,8 @@ Check 'opens' {
   $gui.Refresh()
   Trace "window '$($gui.MainWindowTitle)', exited: $($gui.HasExited)"
   if (-not $ok) { Trace "$why $((Invoke-WebRequest http://127.0.0.1:9223/json).Content)"; Get-Process msedgewebview2 -ErrorAction SilentlyContinue | Where-Object CommandLine -NotLike '*--type=*' | ForEach-Object { Trace $_.CommandLine } }
-  $ok -and $gui.MainWindowTitle -eq 'Portal'
+  $script:window = $gui.MainWindowHandle
+  $ok -and $gui.MainWindowTitle -eq 'Portal' -and [Win.User]::IsWindowVisible($window)
 }
 Check 'lists the profiles' { Within 15 { (Shows 'Old') -and (Shows 'Not connected') } }
 Check 'its button connects' { (Press 'Connect') -and (Within 20 { StateIs connected }) }
@@ -428,7 +444,7 @@ Check 'finds programs' { (Js "window.__TAURI_INTERNALS__.invoke('list_apps').the
 Check 'knows the network' { [bool](Js "window.__TAURI_INTERNALS__.invoke('current_network').then(n => n?.name)") }
 function StartsAtLogin($on) { Js "window.__TAURI_INTERNALS__.invoke('get_prefs').then(p => window.__TAURI_INTERNALS__.invoke('set_prefs', { prefs: { ...p, launch_at_login: $on } })).then(p => p.launch_at_login)" }
 Check 'can start with Windows' { (StartsAtLogin 'true') -and (Get-ItemProperty $run).Portal -match 'portal-desktop.exe" --hidden$' }
-Check 'closing the window keeps it running' { (Press 'Hide window') -and $(Start-Sleep 1; $gui.Refresh(); -not $gui.HasExited -and $gui.MainWindowHandle -eq 0) }
+Check 'closing the window keeps it running' { (Press 'Hide window') -and (Within 5 { -not [Win.User]::IsWindowVisible($window) }) -and -not $gui.HasExited }
 
 Section 'always-on firewall'
 $null = Portal settings firewall=always
