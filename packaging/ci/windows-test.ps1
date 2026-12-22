@@ -154,13 +154,11 @@ $env:WSL_UTF8 = '1'
 $rootfs = "$work\alpine.tar.gz"
 curl.exe -fsSL --retry 3 -o $rootfs https://dl-cdn.alpinelinux.org/alpine/v3.25/releases/x86_64/alpine-minirootfs-3.25.1-x86_64.tar.gz
 if ((Get-FileHash $rootfs).Hash -ne 'b1382140c8e6c1b83d2aa7a1e2f1ea96d049110e9e75f79ea64af63ec0fa5a53') { throw 'wrong Alpine' }
-# Newer systems have WSL 2: a machine of its own on a second network. In
-# WSL 1 the server shares this PC's network.
-$wsl = if ($byApp) { 2 } else { 1 }
-wsl --import vpn "$work\vpn" $rootfs --version $wsl 2>&1 | Out-String | Write-Host
+# WSL 1, where the server shares this PC's network. In WSL 2 it now and then
+# answers a first packet only seconds after getting it.
+wsl --import vpn "$work\vpn" $rootfs --version 1 2>&1 | Out-String | Write-Host
 function Linux($path) { "/mnt/$($path.Substring(0, 1).ToLower())$($path.Substring(2).Replace('\', '/'))" }
-$address = if ($wsl -eq 2) { '""' } else { $me }
-wsl -d vpn -- sh -c "sh $(Linux "$PSScriptRoot\windows-server.sh") $address $(Linux $work)" 2>&1 | Out-String | Write-Host
+wsl -d vpn -- sh -c "sh $(Linux "$PSScriptRoot\windows-server.sh") $me $(Linux $work)" 2>&1 | Out-String | Write-Host
 function ServerUp {
   $script:server = Start-Process wsl -PassThru -WindowStyle Hidden -RedirectStandardOutput "$work\server.log" `
     -RedirectStandardError "$work\server-errors.log" -ArgumentList '-d', 'vpn', '--', 'openvpn', '--cd', '/srv/vpn', '--config', 'server.conf'
@@ -236,9 +234,7 @@ Check 'connects at once, every time' {
   # The first time may take longer, until a setting of the adapter counts.
   $first, $rest = $times
   $rest = $rest | Sort-Object
-  # In WSL 2 the test's server now and then answers a first packet only
-  # seconds after getting it (tcpdump shows both), so there only most count.
-  $rest[4] -lt 2 -and ($wsl -eq 2 -or ($first -lt 5 -and $rest[-1] -lt 2))
+  $first -lt 5 -and $rest[-1] -lt 2
 }
 $null = Portal disconnect
 
