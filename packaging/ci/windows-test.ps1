@@ -139,7 +139,7 @@ $address, $flags = if ($wsl -eq 2) { '""', 'local' } else { $me, '""' }
 wsl -d vpn -- sh -c "sh $(Linux "$PSScriptRoot\windows-server.sh") $address $flags $(Linux $work)" 2>&1 | Out-String | Write-Host
 function ServerUp {
   $script:server = Start-Process wsl -PassThru -WindowStyle Hidden -RedirectStandardOutput "$work\server.log" `
-    -RedirectStandardError "$work\server-errors.log" -ArgumentList '-d', 'vpn', '--cd', '/srv/vpn', '--', 'openvpn', '--config', 'server.conf'
+    -RedirectStandardError "$work\server-errors.log" -ArgumentList '-d', 'vpn', '--', 'openvpn', '--cd', '/srv/vpn', '--config', 'server.conf'
   Within 15 { (Get-Content "$work\server.log" -Raw -ErrorAction SilentlyContinue) -match 'Initialization Sequence Completed' }
 }
 function ServerDown { wsl -d vpn -- pkill openvpn; Within 5 { $server.HasExited } | Out-Null }
