@@ -56,6 +56,8 @@ const FORBIDDEN: &[&str] = &[
     "log-append",
     "status",
     "writepid",
+    // Writes a new key over the file it names.
+    "genkey",
     "cd",
     "chroot",
     "daemon",
@@ -890,6 +892,8 @@ mod tests {
             "plugin /lib/evil.so",
             "--down x",
             "management 0.0.0.0 7505",
+            "genkey secret /etc/passwd",
+            "setenv opt genkey secret /etc/passwd",
         ] {
             let cfg = format!("client\nremote a.example\n{d}\n");
             assert!(
