@@ -4,8 +4,8 @@
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
-const TYPE_A: u16 = 1;
-const TYPE_AAAA: u16 = 28;
+pub const TYPE_A: u16 = 1;
+pub const TYPE_AAAA: u16 = 28;
 const TYPE_CNAME: u16 = 5;
 /// How long clients may keep a blocked answer: short, so turning a
 /// category off takes effect quickly.
@@ -57,6 +57,29 @@ fn read_name(b: &[u8], mut pos: usize) -> Option<(String, usize)> {
         }
     }
     Some((labels.join("."), end?))
+}
+
+/// A query for `name`'s records of type `qtype`.
+pub fn query(id: u16, name: &str, qtype: u16) -> Vec<u8> {
+    let mut m = id.to_be_bytes().to_vec();
+    // RD, one question.
+    m.extend_from_slice(&[0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0]);
+    for l in name.split('.').filter(|l| !l.is_empty() && l.len() < 64) {
+        m.push(l.len() as u8);
+        m.extend_from_slice(l.as_bytes());
+    }
+    m.push(0);
+    m.extend_from_slice(&qtype.to_be_bytes());
+    m.extend_from_slice(&[0, 1]);
+    m
+}
+
+/// Type of the first question.
+pub fn question_type(msg: &[u8]) -> Option<u16> {
+    if u16_at(msg, 4)? == 0 {
+        return None;
+    }
+    u16_at(msg, read_name(msg, 12)?.1)
 }
 
 /// Name asked about in the first question.
@@ -130,14 +153,8 @@ pub fn cname_targets(msg: &[u8]) -> Vec<String> {
 /// The reply for a blocked name: `0.0.0.0` for A, `::` for AAAA, and no
 /// records for anything else, so apps fail fast instead of retrying.
 pub fn blocked(query: &[u8]) -> Option<Vec<u8>> {
-    let end = read_name(query, 12)?.1;
-    let qtype = u16_at(query, end)?;
-    let mut r = query.get(..12)?.to_vec();
-    r[2] = 0x80 | (query[2] & 0x01); // QR, keep RD
-    r[3] = 0x80; // RA, NOERROR
-    r[4..6].copy_from_slice(&1u16.to_be_bytes());
-    r[6..12].fill(0);
-    r.extend_from_slice(query.get(12..end + 4)?);
+    let mut r = no_records(query)?;
+    let qtype = question_type(query)?;
     let data: &[u8] = match qtype {
         TYPE_A => &[0; 4],
         TYPE_AAAA => &[0; 16],
@@ -150,6 +167,19 @@ pub fn blocked(query: &[u8]) -> Option<Vec<u8>> {
     r.extend_from_slice(&BLOCKED_TTL.to_be_bytes());
     r.extend_from_slice(&(data.len() as u16).to_be_bytes());
     r.extend_from_slice(data);
+    Some(r)
+}
+
+/// A successful reply without any records: the name exists, but not with
+/// the type asked for.
+pub fn no_records(query: &[u8]) -> Option<Vec<u8>> {
+    let end = read_name(query, 12)?.1;
+    let mut r = query.get(..12)?.to_vec();
+    r[2] = 0x80 | (query[2] & 0x01); // QR, keep RD
+    r[3] = 0x80; // RA, NOERROR
+    r[4..6].copy_from_slice(&1u16.to_be_bytes());
+    r[6..12].fill(0);
+    r.extend_from_slice(query.get(12..end + 4)?);
     Some(r)
 }
 
@@ -172,14 +202,7 @@ pub mod tests {
 
     /// Build a query for `name` (type A).
     pub fn query(id: u16, name: &str) -> Vec<u8> {
-        let mut m = id.to_be_bytes().to_vec();
-        m.extend_from_slice(&[0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0]);
-        for l in name.split('.') {
-            m.push(l.len() as u8);
-            m.extend_from_slice(l.as_bytes());
-        }
-        m.extend_from_slice(&[0, 0, 1, 0, 1]);
-        m
+        super::query(id, name, TYPE_A)
     }
 
     /// Answer `q` with a CNAME (compressed) and the given A records.

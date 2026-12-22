@@ -40,6 +40,10 @@ pub enum Event {
         direct: Vec<std::net::IpAddr>,
         result: Result<(), String>,
     },
+    /// The machine's routes changed (split tunneling's watcher).
+    RoutesChanged,
+    /// The physical network's resolvers after such a change.
+    DirectDns(Vec<std::net::IpAddr>),
     /// Country IP ranges were loaded (manager's own task).
     GeoLoaded {
         countries: Vec<String>,

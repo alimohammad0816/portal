@@ -49,7 +49,7 @@ impl Plan {
 
 const LAN_V4: &str =
     "10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16, 224.0.0.0/4, 255.255.255.255";
-const LAN_V6: &str = "fe80::/10, fc00::/7, ff00::/8";
+pub const LAN_V6: &str = "fe80::/10, fc00::/7, ff00::/8";
 
 fn cgroup_rule(path: &str) -> String {
     let level = path.split('/').filter(|s| !s.is_empty()).count();
@@ -65,6 +65,9 @@ pub fn ruleset(plan: &Plan) -> String {
     let iface = &plan.iface;
     let mut rules: Vec<String> = vec![
         "oifname \"lo\" accept".into(),
+        // Lookups redirected to the split DNS proxy: they stay on this
+        // machine, but the hook still names the interface they first had.
+        "ip daddr 127.0.0.0/8 accept".into(),
         format!("oifname \"{iface}\" accept"),
     ];
     // The daemon's own traffic: OpenVPN reaching the server, and the split

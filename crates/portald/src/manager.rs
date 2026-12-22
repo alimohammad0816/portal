@@ -26,7 +26,7 @@ use crate::dns::LinkDns;
 use crate::firewall::{self, Firewall, Plan};
 use crate::gateway::Gateway;
 use crate::profiles::{ProfileStore, write_private};
-use crate::split::dnsproxy::{self, Proxy, ProxyConfig, Sink};
+use crate::split::dnsproxy::{self, Proxy, ProxyConfig, SharedLearned, Sink};
 use crate::split::{Link, Split, geoip};
 
 const LOG_LINES: usize = 500;
@@ -96,6 +96,8 @@ pub struct Manager {
     /// Local DNS forwarder for split domains and blocking, while
     /// connected and either needs it.
     dns_proxy: Option<Arc<Proxy>>,
+    /// Addresses apps looked up, kept across connections.
+    learned: SharedLearned,
     /// Blocklists that are on, by id.
     lists: HashMap<String, List>,
     filter: Arc<Filter>,
@@ -182,6 +184,7 @@ impl Manager {
             direct_dns: Vec::new(),
             gateway: None,
             dns_proxy: None,
+            learned: SharedLearned::default(),
             lists: HashMap::new(),
             filter: Arc::default(),
             pending: None,
@@ -196,6 +199,16 @@ impl Manager {
             while let Some((seq, event)) = rx.recv().await {
                 let Some(mgr) = weak.upgrade() else { break };
                 mgr.lock().await.on_event(seq, event);
+            }
+        });
+        // Split addresses expire; apps may use them for longer.
+        let weak = Arc::downgrade(&mgr);
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(dnsproxy::REFRESH);
+            loop {
+                tick.tick().await;
+                let Some(mgr) = weak.upgrade() else { break };
+                mgr.lock().await.split.prepare_domains();
             }
         });
         // Lists age while the service runs, connected or not.
@@ -328,8 +341,12 @@ impl Manager {
     }
 
     fn start_split(&mut self) -> Result<()> {
+        let (events, seq) = (self.events.clone(), self.seq);
         let link = Link {
             server_ip: self.status.server_ip.clone(),
+            on_routes: Some(Arc::new(move || {
+                let _ = events.send((seq, Event::RoutesChanged));
+            })),
         };
         self.split.start(
             &self.settings.split,
@@ -352,10 +369,11 @@ impl Manager {
                     domains: DomainList::default(),
                     vpn: self.vpn_dns(),
                     direct: self.direct_dns.clone(),
+                    direct_v6: false,
                     upstream_port: 53,
                     filter: self.filter.clone(),
                 };
-                match Proxy::start(dnsproxy::LISTEN, config, Sink::Nft) {
+                match Proxy::start(dnsproxy::LISTEN, config, Sink::Nft, self.learned.clone()) {
                     Ok(p) => {
                         self.dns_proxy = Some(Arc::new(p));
                         true
@@ -1027,14 +1045,17 @@ impl Manager {
                 direct,
                 result,
             } => {
+                // The proxy is used even if resolved isn't: other lookups
+                // are redirected to it.
+                if !direct.is_empty() {
+                    self.direct_dns = direct;
+                }
+                self.proxy_dns();
+                self.split.prepare_domains();
                 match result {
                     Ok(()) => {
                         self.dns_ready = self.status.state == ConnState::Connected;
                         self.status.dns_servers = servers;
-                        if !direct.is_empty() {
-                            self.direct_dns = direct;
-                        }
-                        self.proxy_dns();
                     }
                     Err(e) => {
                         warn!("DNS: {e}");
@@ -1044,6 +1065,25 @@ impl Manager {
                 }
                 self.sync_firewall();
                 self.publish();
+            }
+            Event::RoutesChanged => {
+                self.split.network_changed();
+                let (events, seq) = (self.events.clone(), self.seq);
+                tokio::spawn(async move {
+                    // The network's resolvers are set a moment after its
+                    // routes.
+                    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                    let direct = crate::dns::system_servers(TUNNEL_IFACE).await;
+                    let _ = events.send((seq, Event::DirectDns(direct)));
+                });
+            }
+            Event::DirectDns(direct) => {
+                if !direct.is_empty() && direct != self.direct_dns {
+                    info!("split: the network's DNS is now {direct:?}");
+                    self.direct_dns = direct;
+                    self.proxy_dns();
+                    self.split.prepare_domains();
+                }
             }
             Event::GeoLoaded { .. } | Event::BlocklistLoaded { .. } => {}
             Event::NeedsInput {

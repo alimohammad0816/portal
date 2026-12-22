@@ -239,13 +239,27 @@ How it works (`crates/portald/src/split`):
   sockets pick their source address before the mark is set. Connection
   tracking keeps a flow on the side it started on.
 - Policy routing sends marked packets elsewhere. Exclude: `main` without
-  OpenVPN's `0/1`+`128/1` (LAN routes still apply), then a table with the
-  physical gateway. Include: OpenVPN runs with `--route-noexec`, and marked
+  the tunnel's routes (LAN routes still apply), then a table with the
+  physical gateway, which follows network changes (another Wi-Fi, a cable
+  pulled and put back). While there is no physical network, excluded
+  traffic fails rather than use the tunnel. Include: OpenVPN runs with `--route-noexec`, and marked
   packets use a table whose default route is the tunnel.
 - Domains: systemd-resolved sends the tunnel's lookups to a small forwarder
   on `127.0.0.153`. Split names are asked on the side they'll use (so CDNs
-  answer with nearby servers) and their addresses go into an nft set with a
-  timeout before the answer is returned.
+  answer with nearby servers) and their addresses go into an nft set for at
+  least an hour before the answer is returned. Addresses are remembered
+  across reconnects and changes of location, and listed names are looked up
+  as soon as the VPN is up and every 20 minutes after, since apps keep using addresses they already
+  have. In exclude mode, plain DNS lookups sent to any other server are
+  redirected to the forwarder too, so domain rules don't depend on every
+  app using systemd-resolved.
+- IPv6: when the physical network has none, only the tunnel could carry it,
+  so excluded names get no IPv6 addresses and excluded IPv6 traffic is
+  refused, which makes apps use IPv4.
+- Not covered: a browser set to a DNS-over-HTTPS server hides its lookups
+  from domain rules (turn off "secure DNS", or list the browser, network or
+  country instead), and so do containers and virtual machines, whose
+  traffic is forwarded rather than sent by this computer.
 - Open connections: `ss -K` closes the affected sockets (never
   OpenVPN's own), which apps see as a reset.
 - Apps: processes are found by executable once a second and moved into the
@@ -266,8 +280,11 @@ The routing tests run against the real kernel in a throwaway network
 namespace:
 
 ```bash
-cargo test -p portald --no-run && unshare -rn target/debug/deps/portald-* --ignored --test-threads=1 netns
+cargo test -p portald --no-run && unshare -rn target/debug/deps/portald-* --ignored --test-threads=1 net::tests::netns
 ```
+
+`netns_excluded_domain_stays_outside` runs the whole chain and also creates
+a cgroup, so it needs real root (as in CI): `sudo unshare -n … netns`.
 
 ## Blocking
 

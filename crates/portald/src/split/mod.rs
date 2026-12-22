@@ -14,7 +14,7 @@ pub mod geoip;
 pub mod net;
 
 use std::collections::HashSet;
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -22,14 +22,18 @@ use anyhow::Result;
 use portal_core::names::TUNNEL_IFACE;
 use portal_core::split::{DomainList, Rule};
 use portal_core::{SplitMode, SplitSettings};
+use tokio::task::JoinHandle;
 use tracing::{info, warn};
 
 use self::dnsproxy::Proxy;
 
 /// Facts about the running connection that split tunneling needs.
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct Link {
     pub server_ip: Option<String>,
+    /// Called when the machine's routes change while split tunneling is
+    /// on; answer with [`Split::network_changed`].
+    pub on_routes: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 pub struct Split {
@@ -43,6 +47,9 @@ pub struct Split {
     proxy: Option<Arc<Proxy>>,
     tracker: Option<apps::Tracker>,
     server_ip: Option<IpAddr>,
+    /// What the physical network offers (exclude mode).
+    direct: Option<net::Direct>,
+    watcher: Option<JoinHandle<()>>,
     /// Rules in force, to tell what a change added or removed.
     nets: HashSet<String>,
     domains: Vec<Rule>,
@@ -111,6 +118,8 @@ impl Split {
             proxy: None,
             tracker: None,
             server_ip: None,
+            direct: None,
+            watcher: None,
             nets: HashSet::new(),
             domains: Vec::new(),
             apps: Vec::new(),
@@ -153,24 +162,51 @@ impl Split {
         }
         let mode = s.mode;
         let (v4, v6) = static_sets(s, countries);
+        let server_ip: Option<IpAddr> = link.server_ip.as_deref().and_then(|ip| ip.parse().ok());
         if self.system {
             self.tracker()?;
+            // In include mode only the split names' lookups are ours.
+            let capture_dns = match proxy.as_ref().map(|p| p.addr) {
+                Some(SocketAddr::V4(a)) if mode == SplitMode::Exclude => Some(a),
+                _ => None,
+            };
             let spec = net::TableSpec {
                 mode,
                 iface: TUNNEL_IFACE.into(),
                 app_cgroup: Some(apps::CGROUP.into()),
                 daemon_cgroup: self.daemon_cgroup.clone(),
+                // Asked for now: nft refuses a cgroup that doesn't exist.
+                resolver_cgroup: crate::firewall::resolver_cgroup(),
+                capture_dns,
                 static_v4: v4.clone(),
                 static_v6: v6.clone(),
             };
             net::run_nft(&net::table_script(&spec))?;
-            if let Err(e) = net::setup_routing(mode, TUNNEL_IFACE, link.server_ip.as_deref()) {
-                self.stop();
-                return Err(e);
+            let routed = net::setup_routing(mode, TUNNEL_IFACE, server_ip).and_then(|direct| {
+                if mode == SplitMode::Exclude {
+                    net::run_nft(&net::direct_v6_script(direct.v6))?;
+                }
+                Ok(direct)
+            });
+            let direct = match routed {
+                Ok(d) => d,
+                Err(e) => {
+                    // `stop` only cleans up once a mode is set.
+                    self.mode = Some(mode);
+                    self.stop();
+                    return Err(e);
+                }
+            };
+            if mode == SplitMode::Exclude {
+                self.direct = Some(direct);
+                self.watcher = link.on_routes.clone().map(|f| net::watch(move || f()));
             }
             match proxy {
                 Some(p) => {
-                    p.update(|c| c.mode = Some(mode));
+                    p.update(|c| {
+                        c.mode = Some(mode);
+                        c.direct_v6 = direct.v6;
+                    });
                     p.set_domains(DomainList::new(&rules(s)));
                     self.proxy = Some(p);
                 }
@@ -179,7 +215,7 @@ impl Split {
             self.tracker()?.set_apps(&s.apps);
         }
         self.mode = Some(mode);
-        self.server_ip = link.server_ip.as_deref().and_then(|ip| ip.parse().ok());
+        self.server_ip = server_ip;
         self.nets = v4.iter().chain(&v6).cloned().collect();
         self.domains = domain_rules(s);
         self.apps = s.apps.iter().map(|a| a.path.clone()).collect();
@@ -247,6 +283,11 @@ impl Split {
                 nets: added_nets,
             };
             self.close_broken(&targets);
+            if let Some(p) = &self.proxy
+                && !added.is_empty()
+            {
+                p.prepare(&DomainList::new(&added));
+            }
             if !added.is_empty() || removed {
                 flows::flush_resolved();
             }
@@ -259,6 +300,43 @@ impl Split {
             self.tracker()?.set_apps(&s.apps);
         }
         Ok(())
+    }
+
+    /// Routes changed (another Wi-Fi, a cable, a router restart, IPv6
+    /// coming or going): keep split traffic on the physical network.
+    pub fn network_changed(&mut self) {
+        let Some(before) = self.direct else { return };
+        let now = match net::sync_direct(TUNNEL_IFACE, self.server_ip) {
+            Ok(d) => d,
+            Err(e) => {
+                warn!("split routes: {e:#}");
+                return;
+            }
+        };
+        if now == before {
+            return;
+        }
+        info!("split: the physical network changed: {now:?}");
+        if now.v6 != before.v6 {
+            if let Err(e) = net::run_nft(&net::direct_v6_script(now.v6)) {
+                warn!("split IPv6 rules: {e:#}");
+                return;
+            }
+            if let Some(p) = &self.proxy {
+                p.update(|c| c.direct_v6 = now.v6);
+            }
+        }
+        self.direct = Some(now);
+    }
+
+    /// Look the split domains up again (their resolvers are known now, or
+    /// have changed).
+    pub fn prepare_domains(&self) {
+        if let Some(p) = &self.proxy
+            && !self.domains.is_empty()
+        {
+            p.prepare(&DomainList::new(&self.domains));
+        }
     }
 
     /// Split the addresses apps already looked up for `domains` (they keep
@@ -424,6 +502,10 @@ impl Split {
     }
 
     pub fn stop(&mut self) {
+        if let Some(w) = self.watcher.take() {
+            w.abort();
+        }
+        self.direct = None;
         if let Some(p) = self.proxy.take() {
             // The proxy may keep running for blocking.
             p.set_domains(DomainList::default());
@@ -473,5 +555,91 @@ mod tests {
         assert_eq!(sp.mode(), Some(SplitMode::Exclude));
         sp.stop();
         assert_eq!(sp.mode(), None);
+    }
+
+    /// The whole thing against the real kernel: an app that asks a public
+    /// DNS server directly, a network that goes away and comes back, and a
+    /// change of location while the app keeps using a cached address.
+    /// Needs to create a cgroup on top of what the `net` tests need.
+    #[tokio::test]
+    #[ignore]
+    async fn netns_excluded_domain_stays_outside() {
+        use super::dnsmsg::tests::{answer, query};
+        use super::dnsproxy::{ProxyConfig, SharedLearned, Sink};
+        use super::net::tests::{fake_network, leaves_via, sh};
+        use std::time::Duration;
+        use tokio::net::UdpSocket;
+
+        fake_network(true);
+        let up = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let port = up.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let mut buf = vec![0u8; 512];
+            loop {
+                let (n, from) = up.recv_from(&mut buf).await.unwrap();
+                let r = answer(&buf[..n], &[[2, 144, 1, 1]], 60);
+                up.send_to(&r, from).await.unwrap();
+            }
+        });
+        let learned = SharedLearned::default();
+        let proxy = || {
+            let cfg = ProxyConfig {
+                mode: None,
+                filter: Arc::default(),
+                domains: DomainList::default(),
+                vpn: vec!["127.0.0.1".parse().unwrap()],
+                direct: vec![],
+                direct_v6: false,
+                upstream_port: port,
+            };
+            Arc::new(Proxy::start("127.0.0.153:0", cfg, Sink::Nft, learned.clone()).unwrap())
+        };
+        let settings = SplitSettings {
+            enabled: true,
+            hosts: vec!["*.snapp.ir".into()],
+            ..SplitSettings::default()
+        };
+        let (tx, mut routes) = tokio::sync::mpsc::unbounded_channel();
+        let link = Link {
+            server_ip: Some("203.0.113.1".into()),
+            on_routes: Some(Arc::new(move || {
+                let _ = tx.send(());
+            })),
+        };
+        let mut sp = Split::new(true, None);
+        let first = proxy();
+        sp.start(&settings, &[], &link, Some(first.clone()))
+            .unwrap();
+        assert_eq!(leaves_via("2.144.1.1"), "portal0", "nobody asked yet");
+
+        let app = UdpSocket::bind("0.0.0.0:0").await.unwrap();
+        app.connect("8.8.8.8:53").await.unwrap();
+        app.send(&query(1, "api.snapp.ir")).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), app.recv(&mut [0; 512]))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(leaves_via("2.144.1.1"), "eth0");
+
+        // The watcher's first report, then the network goes and returns.
+        routes.recv().await.unwrap();
+        sp.network_changed();
+        sh("ip link set eth0 down; ip link set eth0 up
+            ip route add default via 192.168.1.1 dev eth0
+            ip neigh replace 192.168.1.1 lladdr 02:00:00:00:00:01 dev eth0");
+        tokio::time::timeout(Duration::from_secs(3), routes.recv())
+            .await
+            .unwrap();
+        sp.network_changed();
+        assert_eq!(leaves_via("2.144.1.1"), "eth0", "after the link came back");
+
+        // Another location: everything is torn down and set up again, and
+        // the app doesn't look the name up a second time.
+        sp.stop();
+        first.stop();
+        assert_eq!(leaves_via("2.144.1.1"), "portal0", "split is off");
+        sp.start(&settings, &[], &link, Some(proxy())).unwrap();
+        assert_eq!(leaves_via("2.144.1.1"), "eth0", "after switching location");
+        sp.stop();
     }
 }

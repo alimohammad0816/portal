@@ -81,9 +81,30 @@ pub async fn configure(iface: &str, cfg: &LinkDns) -> Result<()> {
     Ok(())
 }
 
-/// The resolvers configured for every link except `iface`, plus the global
-/// ones: what the physical network uses.
+/// What the physical network uses: the resolvers configured for every link
+/// except `iface`, plus the global ones. Without systemd-resolved, those in
+/// `/etc/resolv.conf`.
 pub async fn system_servers(iface: &str) -> Vec<IpAddr> {
+    let servers = resolved_servers(iface).await;
+    if !servers.is_empty() {
+        return servers;
+    }
+    std::fs::read_to_string("/etc/resolv.conf")
+        .map(|text| parse_resolv_conf(&text))
+        .unwrap_or_default()
+}
+
+fn parse_resolv_conf(text: &str) -> Vec<IpAddr> {
+    text.lines()
+        .filter_map(|l| {
+            let mut w = l.split_whitespace();
+            (w.next() == Some("nameserver")).then(|| w.next()?.parse().ok())?
+        })
+        .filter(|ip: &IpAddr| !ip.is_loopback())
+        .collect()
+}
+
+async fn resolved_servers(iface: &str) -> Vec<IpAddr> {
     let skip = ifindex(iface).unwrap_or(-1);
     let Ok(conn) = zbus::Connection::system().await else {
         return vec![];
@@ -189,6 +210,18 @@ mod tests {
             ]
         );
         assert_eq!(d, vec!["a.example", "b.example"]);
+    }
+
+    #[test]
+    fn reads_resolv_conf() {
+        let text = "# comment\nnameserver 127.0.0.53\nsearch lan\nnameserver 192.168.1.1\nnameserver fd00::1\nnameserver bad\n";
+        assert_eq!(
+            parse_resolv_conf(text),
+            vec![
+                "192.168.1.1".parse::<IpAddr>().unwrap(),
+                "fd00::1".parse().unwrap()
+            ]
+        );
     }
 
     #[test]

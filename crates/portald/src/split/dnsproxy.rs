@@ -30,9 +30,13 @@ use crate::blocking::Filter;
 pub const LISTEN: &str = "127.0.0.153:53";
 const TIMEOUT: Duration = Duration::from_secs(3);
 /// Keep split addresses at least this long, however short the TTL: apps
-/// cache answers longer than they're told to.
-const MIN_TTL: u32 = 300;
+/// (browsers, connection pools, Java, ...) reuse answers long after they
+/// expire, and would then reach a split site through the tunnel.
+const MIN_TTL: u32 = 3600;
 const MAX_TTL: u32 = 6 * 3600;
+/// How often to look the split names up again, well within `MIN_TTL`, so
+/// addresses that are still current never leave the nft sets.
+pub const REFRESH: Duration = Duration::from_secs(MIN_TTL as u64 / 3);
 
 #[derive(Debug, Clone)]
 pub struct ProxyConfig {
@@ -44,6 +48,9 @@ pub struct ProxyConfig {
     pub vpn: Vec<IpAddr>,
     /// The physical network's resolvers.
     pub direct: Vec<IpAddr>,
+    /// The physical network has IPv6. Without it, excluded names get no
+    /// IPv6 addresses: only the tunnel could reach those.
+    pub direct_v6: bool,
     pub upstream_port: u16,
     pub filter: Arc<Filter>,
 }
@@ -77,7 +84,21 @@ impl Sink {
 /// How many recent answers to keep for names that aren't split (yet).
 const RECENT_MAX: usize = 4096;
 
-/// What the proxy remembers about answers.
+/// How many addresses to keep per name; CDNs hand out different ones
+/// every time.
+const RECENT_ADDRS: usize = 64;
+/// How many recently used names to look up again ahead of apps.
+const PREPARE_MAX: usize = 128;
+/// Firefox turns off its built-in DNS over HTTPS, which would hide lookups
+/// from the split rules, when this name has no addresses. (Not if the user
+/// chose a DoH server themselves.)
+const DOH_CANARY: &str = "use-application-dns.net";
+
+pub type SharedLearned = Arc<Mutex<Learned>>;
+
+/// What the proxy remembers about answers. Outlives the proxy, so apps'
+/// cached addresses are still split after a reconnect or a change of
+/// location.
 #[derive(Debug, Default)]
 pub struct Learned {
     /// Which split names each address in the nft sets was learned for, and
@@ -87,31 +108,44 @@ pub struct Learned {
     /// Recent answers for every name. Apps keep using addresses they looked
     /// up before a domain was listed; this is where those are found.
     /// (resolved doesn't cache answers from this proxy: it's on localhost.)
-    recent: HashMap<String, (Vec<IpAddr>, Instant)>,
+    recent: HashMap<String, HashMap<IpAddr, Instant>>,
 }
 
 fn normalize(name: &str) -> String {
     name.trim_end_matches('.').to_ascii_lowercase()
 }
 
+fn secs_left(until: Instant, now: Instant) -> u32 {
+    u32::try_from(until.saturating_duration_since(now).as_secs()).unwrap_or(MAX_TTL)
+}
+
 impl Learned {
     fn remember(&mut self, name: &str, entries: &[(IpAddr, u32)], now: Instant) {
-        let secs = entries.iter().map(|(_, s)| *s).max().unwrap_or(MIN_TTL);
-        let until = now + Duration::from_secs(u64::from(secs));
-        if self.recent.len() >= RECENT_MAX {
-            self.recent.retain(|_, (_, u)| *u > now);
+        let name = normalize(name);
+        if self.recent.len() >= RECENT_MAX && !self.recent.contains_key(&name) {
+            self.recent.retain(|_, ips| ips.values().any(|u| *u > now));
             if self.recent.len() >= RECENT_MAX
                 && let Some(oldest) = self
                     .recent
                     .iter()
-                    .min_by_key(|(_, (_, u))| *u)
+                    .min_by_key(|(_, ips)| ips.values().max().copied())
                     .map(|(n, _)| n.clone())
             {
                 self.recent.remove(&oldest);
             }
         }
-        let ips = entries.iter().map(|(ip, _)| *ip).collect();
-        self.recent.insert(normalize(name), (ips, until));
+        let ips = self.recent.entry(name).or_default();
+        ips.retain(|_, until| *until > now);
+        for (ip, secs) in entries {
+            let until = now + Duration::from_secs(u64::from(*secs));
+            let slot = ips.entry(*ip).or_insert(until);
+            *slot = (*slot).max(until);
+        }
+        while ips.len() > RECENT_ADDRS
+            && let Some(first) = ips.iter().min_by_key(|(_, u)| **u).map(|(ip, _)| *ip)
+        {
+            ips.remove(&first);
+        }
     }
 
     /// Recently answered addresses of names `domains` matches, with the
@@ -119,16 +153,18 @@ impl Learned {
     fn recent_matching(&self, domains: &DomainList, now: Instant) -> Vec<(String, IpAddr, u32)> {
         self.recent
             .iter()
-            .filter(|(n, (_, until))| *until > now && domains.matches(n))
-            .flat_map(|(n, (ips, until))| {
-                let left = u32::try_from((*until - now).as_secs()).unwrap_or(MAX_TTL);
+            .filter(|(n, _)| domains.matches(n))
+            .flat_map(|(n, ips)| {
                 ips.iter()
-                    .map(move |ip| (n.clone(), *ip, left.max(MIN_TTL)))
+                    .filter(|(_, until)| **until > now)
+                    .map(move |(ip, until)| (n.clone(), *ip, secs_left(*until, now).max(MIN_TTL)))
             })
             .collect()
     }
 
-    fn add(&mut self, name: &str, entries: &[(IpAddr, u32)], now: Instant) {
+    /// Record split addresses. Returns them with the time each one has to
+    /// stay in the nft sets, which an earlier answer may have made longer.
+    fn add(&mut self, name: &str, entries: &[(IpAddr, u32)], now: Instant) -> Vec<(IpAddr, u32)> {
         let name = normalize(name);
         for (ip, secs) in entries {
             let until = now + Duration::from_secs(u64::from(*secs));
@@ -140,6 +176,13 @@ impl Learned {
                 .or_insert(until);
             *slot = (*slot).max(until);
         }
+        entries
+            .iter()
+            .map(|(ip, secs)| {
+                let until = self.split.get(ip).and_then(|n| n.values().max());
+                (*ip, until.map_or(*secs, |u| secs_left(*u, now).max(*secs)))
+            })
+            .collect()
     }
 
     /// Live addresses learned for any name `domains` matches.
@@ -177,66 +220,55 @@ impl Learned {
 }
 
 struct Route {
-    upstreams: Vec<IpAddr>,
-    mark: u32,
+    /// Resolvers to try in order, with the mark that sends the lookup out
+    /// on the right side.
+    upstreams: Vec<(IpAddr, u32)>,
     record: bool,
 }
 
 fn route_for(cfg: &ProxyConfig, name: Option<&str>) -> Route {
-    let mut r = route_for_inner(cfg, name);
-    if r.upstreams.is_empty() {
-        // The server pushed no resolvers: fall back to the physical network's.
-        r.upstreams = cfg.direct.clone();
-        r.mark = if cfg.mode == Some(SplitMode::Exclude) {
-            MARK_DIRECT
-        } else {
-            0
-        };
+    let with = |ips: &[IpAddr], mark| ips.iter().map(|ip| (*ip, mark)).collect::<Vec<_>>();
+    let listed = name.is_some_and(|n| cfg.domains.matches(n));
+    // Resolvers for the name's side first. The others stand in when there
+    // are none; for excluded names also when they don't answer, since any
+    // address is better than none and the traffic goes around either way.
+    let (upstreams, record) = match (cfg.mode, listed) {
+        (None, _) => (with(&cfg.vpn, 0), false),
+        (Some(SplitMode::Exclude), true) => {
+            let mut u = with(&cfg.direct, MARK_DIRECT);
+            u.extend(with(&cfg.vpn, 0));
+            (u, true)
+        }
+        (Some(SplitMode::Exclude), false) => (with(&cfg.vpn, 0), false),
+        (Some(SplitMode::Include), true) => (with(&cfg.vpn, MARK_TUNNEL), true),
+        (Some(SplitMode::Include), false) if !cfg.direct.is_empty() => {
+            (with(&cfg.direct, 0), false)
+        }
+        (Some(SplitMode::Include), false) => (with(&cfg.vpn, 0), false),
+    };
+    if !upstreams.is_empty() {
+        return Route { upstreams, record };
     }
-    r
+    // The server pushed no resolvers: fall back to the physical network's.
+    let mark = if cfg.mode == Some(SplitMode::Exclude) {
+        MARK_DIRECT
+    } else {
+        0
+    };
+    Route {
+        upstreams: with(&cfg.direct, mark),
+        record,
+    }
 }
 
-fn route_for_inner(cfg: &ProxyConfig, name: Option<&str>) -> Route {
-    let Some(mode) = cfg.mode else {
-        return Route {
-            upstreams: cfg.vpn.clone(),
-            mark: 0,
-            record: false,
-        };
-    };
-    let listed = name.is_some_and(|n| cfg.domains.matches(n));
-    match (mode, listed) {
-        (SplitMode::Exclude, true) if !cfg.direct.is_empty() => Route {
-            upstreams: cfg.direct.clone(),
-            mark: MARK_DIRECT,
-            record: true,
-        },
-        (SplitMode::Exclude, true) => Route {
-            upstreams: cfg.vpn.clone(),
-            mark: 0,
-            record: true,
-        },
-        (SplitMode::Exclude, false) => Route {
-            upstreams: cfg.vpn.clone(),
-            mark: 0,
-            record: false,
-        },
-        (SplitMode::Include, true) => Route {
-            upstreams: cfg.vpn.clone(),
-            mark: MARK_TUNNEL,
-            record: true,
-        },
-        (SplitMode::Include, false) if !cfg.direct.is_empty() => Route {
-            upstreams: cfg.direct.clone(),
-            mark: 0,
-            record: false,
-        },
-        (SplitMode::Include, false) => Route {
-            upstreams: cfg.vpn.clone(),
-            mark: 0,
-            record: false,
-        },
-    }
+/// Lookups answered with "no such records" for split tunneling's sake.
+fn hidden(cfg: &ProxyConfig, name: Option<&str>, qtype: Option<u16>) -> bool {
+    let Some(name) = name else { return false };
+    (cfg.mode.is_some() && !cfg.domains.is_empty() && name == DOH_CANARY)
+        || (cfg.mode == Some(SplitMode::Exclude)
+            && !cfg.direct_v6
+            && qtype == Some(dnsmsg::TYPE_AAAA)
+            && cfg.domains.matches(name))
 }
 
 fn socket(kind: Type, proto: Protocol, target: &SocketAddr, mark: u32) -> Result<Socket> {
@@ -293,7 +325,7 @@ const fn libc_einprogress() -> i32 {
 #[derive(Clone)]
 struct Ctx {
     cfg: SharedConfig,
-    learned: Arc<Mutex<Learned>>,
+    learned: SharedLearned,
     sink: Sink,
     blocked: Arc<AtomicU64>,
 }
@@ -303,12 +335,13 @@ struct Ctx {
 async fn resolve(query: &[u8], tcp: bool, ctx: &Ctx) -> Option<Vec<u8>> {
     let (cfg, learned, sink) = (&ctx.cfg, &ctx.learned, &ctx.sink);
     let name = dnsmsg::question_name(query);
-    let (route, port, filter) = {
+    let (route, port, filter, hide) = {
         let c = cfg.read().ok()?;
         (
             route_for(&c, name.as_deref()),
             c.upstream_port,
             c.filter.clone(),
+            hidden(&c, name.as_deref(), dnsmsg::question_type(query)),
         )
     };
     if name.as_deref().is_some_and(|n| filter.blocks(n)) {
@@ -316,12 +349,15 @@ async fn resolve(query: &[u8], tcp: bool, ctx: &Ctx) -> Option<Vec<u8>> {
         ctx.blocked.fetch_add(1, Ordering::Relaxed);
         return dnsmsg::blocked(query);
     }
-    for up in &route.upstreams {
+    if hide {
+        return dnsmsg::no_records(query);
+    }
+    for (up, mark) in &route.upstreams {
         let target = SocketAddr::new(*up, port);
         let reply = if tcp {
-            ask_tcp(query, target, route.mark).await
+            ask_tcp(query, target, *mark).await
         } else {
-            ask_udp(query, target, route.mark).await
+            ask_udp(query, target, *mark).await
         };
         match reply {
             Ok(r) => {
@@ -332,7 +368,7 @@ async fn resolve(query: &[u8], tcp: bool, ctx: &Ctx) -> Option<Vec<u8>> {
                     ctx.blocked.fetch_add(1, Ordering::Relaxed);
                     return dnsmsg::blocked(query);
                 }
-                let addrs: Vec<(IpAddr, u32)> = dnsmsg::answer_addresses(&r)
+                let mut addrs: Vec<(IpAddr, u32)> = dnsmsg::answer_addresses(&r)
                     .into_iter()
                     .map(|(ip, ttl)| (ip, ttl.clamp(MIN_TTL, MAX_TTL)))
                     .collect();
@@ -342,7 +378,7 @@ async fn resolve(query: &[u8], tcp: bool, ctx: &Ctx) -> Option<Vec<u8>> {
                     let now = Instant::now();
                     l.remember(n, &addrs, now);
                     if route.record {
-                        l.add(n, &addrs, now);
+                        addrs = l.add(n, &addrs, now);
                     }
                 }
                 if route.record && !addrs.is_empty() {
@@ -359,15 +395,21 @@ async fn resolve(query: &[u8], tcp: bool, ctx: &Ctx) -> Option<Vec<u8>> {
 
 pub struct Proxy {
     pub config: SharedConfig,
-    learned: Arc<Mutex<Learned>>,
+    learned: SharedLearned,
     blocked: Arc<AtomicU64>,
+    ctx: Ctx,
     tasks: Vec<JoinHandle<()>>,
     pub addr: SocketAddr,
 }
 
 impl Proxy {
     /// Bind and start serving. Must run inside the tokio runtime.
-    pub fn start(listen: &str, config: ProxyConfig, sink: Sink) -> Result<Proxy> {
+    pub fn start(
+        listen: &str,
+        config: ProxyConfig,
+        sink: Sink,
+        learned: SharedLearned,
+    ) -> Result<Proxy> {
         let addr: SocketAddr = listen.parse()?;
         let std_udp =
             std::net::UdpSocket::bind(addr).with_context(|| format!("binding {addr}/udp"))?;
@@ -379,7 +421,6 @@ impl Proxy {
         let udp = Arc::new(UdpSocket::from_std(std_udp)?);
         let tcp = TcpListener::from_std(std_tcp)?;
         let config = Arc::new(RwLock::new(config));
-        let learned = Arc::new(Mutex::new(Learned::default()));
         let blocked = Arc::new(AtomicU64::new(0));
         let ctx = Ctx {
             cfg: config.clone(),
@@ -408,7 +449,7 @@ impl Proxy {
             }
         });
 
-        let c = ctx;
+        let c = ctx.clone();
         let tcp_task = tokio::spawn(async move {
             loop {
                 let Ok((mut conn, _)) = tcp.accept().await else {
@@ -443,6 +484,7 @@ impl Proxy {
             config,
             learned,
             blocked,
+            ctx,
             tasks: vec![udp_task, tcp_task],
             addr,
         })
@@ -478,12 +520,52 @@ impl Proxy {
         if let Ok(mut l) = self.learned.lock() {
             for (name, ip, secs) in l.recent_matching(domains, now) {
                 if c.domains.matches(&name) {
-                    l.add(&name, &[(ip, secs)], now);
-                    out.push((ip, secs));
+                    out.extend(l.add(&name, &[(ip, secs)], now));
                 }
             }
         }
         out
+    }
+
+    /// Look up `domains` now, so their addresses are split before an app
+    /// uses one it knew from before the VPN was up. Wildcards can't be
+    /// listed, so for those it's `www.` and the names used recently.
+    pub fn prepare(&self, domains: &DomainList) {
+        let v6 = match self.config.read() {
+            Ok(c) if c.mode.is_some() => c.mode == Some(SplitMode::Include) || c.direct_v6,
+            _ => return,
+        };
+        let mut names: Vec<String> = self
+            .learned
+            .lock()
+            .map(|l| l.recent.keys().cloned().collect())
+            .unwrap_or_default();
+        for d in domains.routing_domains() {
+            if d.contains('.') {
+                names.push(format!("www.{d}"));
+            }
+            names.push(d);
+        }
+        // Listed names come last in the list but matter most.
+        names.reverse();
+        names.retain(|n| domains.matches(n));
+        names.truncate(PREPARE_MAX);
+        let ctx = self.ctx.clone();
+        tokio::spawn(async move {
+            for batch in names.chunks(8) {
+                let mut lookups = tokio::task::JoinSet::new();
+                for n in batch {
+                    for qtype in [dnsmsg::TYPE_A, dnsmsg::TYPE_AAAA] {
+                        if qtype == dnsmsg::TYPE_AAAA && !v6 {
+                            continue;
+                        }
+                        let (q, ctx) = (dnsmsg::query(0x5470, n, qtype), ctx.clone());
+                        lookups.spawn(async move { resolve(&q, false, &ctx).await });
+                    }
+                }
+                while lookups.join_next().await.is_some() {}
+            }
+        });
     }
 
     /// Addresses currently split because of a name `domains` matches.
@@ -541,9 +623,11 @@ mod tests {
             // the direct side is left empty here.
             vpn: vec!["127.0.0.1".parse().unwrap()],
             direct: vec![],
+            direct_v6: true,
             upstream_port: port,
         };
-        let proxy = Proxy::start("127.0.0.1:0", cfg, Sink::Test(tx)).unwrap();
+        let proxy =
+            Proxy::start("127.0.0.1:0", cfg, Sink::Test(tx), SharedLearned::default()).unwrap();
         let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         client.connect(proxy.addr).await.unwrap();
 
@@ -598,10 +682,12 @@ mod tests {
             domains: DomainList::default(),
             vpn: vec!["127.0.0.1".parse().unwrap()],
             direct: vec![],
+            direct_v6: true,
             upstream_port: 9, // discard: nothing answers
         };
         let (tx, _rx) = mpsc::unbounded_channel();
-        let proxy = Proxy::start("127.0.0.1:0", cfg, Sink::Test(tx)).unwrap();
+        let proxy =
+            Proxy::start("127.0.0.1:0", cfg, Sink::Test(tx), SharedLearned::default()).unwrap();
         let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         client.connect(proxy.addr).await.unwrap();
         client.send(&query(5, "x.example")).await.unwrap();
@@ -629,11 +715,13 @@ mod tests {
             domains: DomainList::default(),
             vpn: vec!["127.0.0.1".parse().unwrap()],
             direct: vec![],
+            direct_v6: true,
             upstream_port: port,
             filter: Arc::new(Filter::new([list.as_slice()], &settings, vec![])),
         };
         let (tx, mut rx) = mpsc::unbounded_channel();
-        let proxy = Proxy::start("127.0.0.1:0", cfg, Sink::Test(tx)).unwrap();
+        let proxy =
+            Proxy::start("127.0.0.1:0", cfg, Sink::Test(tx), SharedLearned::default()).unwrap();
         let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         client.connect(proxy.addr).await.unwrap();
         let mut buf = vec![0u8; 512];
@@ -700,30 +788,133 @@ mod tests {
             domains: DomainList::new(&rules),
             vpn: vec!["10.8.0.1".parse().unwrap()],
             direct: vec!["192.168.1.1".parse().unwrap()],
+            direct_v6: false,
             upstream_port: 53,
         };
         let r = route_for(&cfg, Some("snapp.ir"));
         assert_eq!(
-            (r.upstreams[0].to_string(), r.mark, r.record),
+            (r.upstreams[0].0.to_string(), r.upstreams[0].1, r.record),
             ("192.168.1.1".into(), MARK_DIRECT, true)
         );
         let r = route_for(&cfg, Some("google.com"));
         assert_eq!(
-            (r.upstreams[0].to_string(), r.mark, r.record),
+            (r.upstreams[0].0.to_string(), r.upstreams[0].1, r.record),
             ("10.8.0.1".into(), 0, false)
+        );
+        cfg.mode = Some(SplitMode::Exclude);
+        assert_eq!(
+            route_for(&cfg, Some("snapp.ir")).upstreams[1],
+            ("10.8.0.1".parse().unwrap(), 0),
+            "the VPN's resolvers stand in when the network's don't answer"
         );
         cfg.mode = Some(SplitMode::Include);
         let r = route_for(&cfg, Some("snapp.ir"));
         assert_eq!(
-            (r.upstreams[0].to_string(), r.mark, r.record),
+            (r.upstreams[0].0.to_string(), r.upstreams[0].1, r.record),
             ("10.8.0.1".into(), MARK_TUNNEL, true)
         );
         // Blocking only: everything goes to the VPN's resolvers, unmarked.
         cfg.mode = None;
         let r = route_for(&cfg, Some("snapp.ir"));
         assert_eq!(
-            (r.upstreams[0].to_string(), r.mark, r.record),
+            (r.upstreams[0].0.to_string(), r.upstreams[0].1, r.record),
             ("10.8.0.1".into(), 0, false)
+        );
+    }
+
+    fn cfg(port: u16, hosts: &[&str]) -> ProxyConfig {
+        let rules: Vec<Rule> = hosts.iter().map(|h| Rule::parse(h).unwrap()).collect();
+        ProxyConfig {
+            mode: Some(SplitMode::Exclude),
+            filter: Arc::default(),
+            domains: DomainList::new(&rules),
+            vpn: vec!["127.0.0.1".parse().unwrap()],
+            direct: vec![],
+            direct_v6: false,
+            upstream_port: port,
+        }
+    }
+
+    #[test]
+    fn hides_ipv6_only_the_tunnel_could_reach() {
+        let mut c = cfg(53, &["*.ir"]);
+        let aaaa = Some(dnsmsg::TYPE_AAAA);
+        assert!(hidden(&c, Some("snapp.ir"), aaaa));
+        assert!(!hidden(&c, Some("snapp.ir"), Some(dnsmsg::TYPE_A)));
+        assert!(!hidden(&c, Some("google.com"), aaaa));
+        assert!(hidden(&c, Some(DOH_CANARY), Some(dnsmsg::TYPE_A)));
+        c.direct_v6 = true;
+        assert!(!hidden(&c, Some("snapp.ir"), aaaa));
+        c.direct_v6 = false;
+        c.mode = Some(SplitMode::Include);
+        assert!(!hidden(&c, Some("snapp.ir"), aaaa));
+        c.mode = None;
+        assert!(!hidden(&c, Some(DOH_CANARY), Some(dnsmsg::TYPE_A)));
+    }
+
+    /// A new connection (or location) starts a new proxy; addresses apps
+    /// still hold from the last one must be split from the start.
+    #[tokio::test]
+    async fn remembers_addresses_across_connections() {
+        let (port, _up) = upstream([2, 144, 1, 1]).await;
+        let learned = SharedLearned::default();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let start = || {
+            Proxy::start(
+                "127.0.0.1:0",
+                cfg(port, &["*.snapp.ir"]),
+                Sink::Test(tx.clone()),
+                learned.clone(),
+            )
+            .unwrap()
+        };
+        let first = start();
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        client.connect(first.addr).await.unwrap();
+        client.send(&query(1, "api.snapp.ir")).await.unwrap();
+        client.recv(&mut [0; 512]).await.unwrap();
+        rx.recv().await.unwrap();
+        first.set_domains(DomainList::default());
+        first.stop();
+
+        let second = start();
+        let listed = DomainList::new(&[Rule::parse("*.snapp.ir").unwrap()]);
+        assert_eq!(
+            second.seed(&listed),
+            vec![("2.144.1.1".parse().unwrap(), MIN_TTL)]
+        );
+        // Looked up again on its own: api.snapp.ir (used before) and www.
+        second.prepare(&listed);
+        for _ in 0..2 {
+            let got = tokio::time::timeout(Duration::from_secs(2), rx.recv()).await;
+            assert_eq!(got.unwrap().unwrap()[0].0.to_string(), "2.144.1.1");
+        }
+        second.stop();
+    }
+
+    #[test]
+    fn a_shorter_answer_never_shortens_an_entry() {
+        let ip: IpAddr = "5.5.5.5".parse().unwrap();
+        let now = Instant::now();
+        let mut l = Learned::default();
+        assert_eq!(l.add("a.ir", &[(ip, 9000)], now), vec![(ip, 9000)]);
+        assert_eq!(l.add("b.ir", &[(ip, MIN_TTL)], now), vec![(ip, 9000)]);
+    }
+
+    #[test]
+    fn remembers_rotating_addresses() {
+        let now = Instant::now();
+        let mut l = Learned::default();
+        for i in 0..100u8 {
+            let ip = IpAddr::from([5, 5, 5, i]);
+            l.remember("cdn.ir", &[(ip, MIN_TTL + u32::from(i))], now);
+        }
+        let list = DomainList::new(&[Rule::parse("cdn.ir").unwrap()]);
+        let got = l.recent_matching(&list, now);
+        assert_eq!(got.len(), RECENT_ADDRS);
+        assert!(
+            got.iter()
+                .any(|(_, ip, _)| *ip == IpAddr::from([5, 5, 5, 99]))
         );
     }
 }
