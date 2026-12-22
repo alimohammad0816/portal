@@ -236,9 +236,10 @@ Check 'connects at once, every time' {
   # The first time may take longer, until a setting of the adapter counts.
   $first, $rest = $times
   $rest = $rest | Sort-Object
-  # WSL 2's network loses the first packet now and then, also of OpenVPN
-  # alone, and that is sent again after two seconds.
-  $first -lt 5 -and $rest[4] -lt 2 -and $rest[-1] -lt $(if ($wsl -eq 2) { 4 } else { 2 })
+  # WSL 2's network loses the first packets now and then, also of OpenVPN
+  # alone. They're sent again after two seconds, and four after that.
+  $most = if ($wsl -eq 2) { 9 } else { 2 }
+  $first -lt [Math]::Max(5, $most) -and $rest[4] -lt 2 -and $rest[-1] -lt $most
 }
 $null = Portal disconnect
 
@@ -361,6 +362,18 @@ Check 'no rules are left' { $n = (Rules); $f = @(Filters).Count; Trace "$n DNS, 
 Check 'routes are as before' { Same $routesBefore (Table) }
 Check 'DNS is as before' { Within 5 { Real 'www.example.org' } }
 Check 'the internet works' { Direct http://1.0.0.1/ }
+# A name never asked for before, so the answer is from no cache. Asking the
+# servers of a tunnel that's gone takes twelve seconds.
+Check 'names work at once, every time' {
+  $times = foreach ($i in 1..8) {
+    $null = Portal connect Test
+    $null = Pretend 'www.example.com'
+    $null = Portal disconnect
+    (Measure-Command { $null = AddressOf "$([guid]::NewGuid()).example.org" }).TotalSeconds
+  }
+  Trace (($times | ForEach-Object { '{0:n1}s' -f $_ }) -join ' ')
+  ($times | Measure-Object -Maximum).Maximum -lt 5
+}
 
 Section 'the app'
 # Its window is a web page that can be asked and clicked from here.

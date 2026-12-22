@@ -91,7 +91,7 @@ mod system {
                 key.set_number("ConfigOptions", 8)?;
             }
             suffixes(&cfg.search);
-            flush_cache();
+            reread();
             info!(
                 "DNS for {iface}: {:?} (routing {:?})",
                 cfg.servers, cfg.routing
@@ -119,7 +119,7 @@ mod system {
         let _guard = CHANGING.lock().unwrap_or_else(|e| e.into_inner());
         if remove() {
             suffixes(&[]);
-            flush_cache();
+            reread();
         }
     }
 
@@ -159,6 +159,15 @@ mod system {
                 .ok()
         });
         found.await.ok().flatten().unwrap_or_default()
+    }
+
+    /// Have the system's resolver use the rules as they are now. Until it's
+    /// told, it may go on asking the servers of a tunnel that's gone.
+    fn reread() {
+        if let Err(e) = setup::notify_service("Dnscache") {
+            warn!("telling Windows about its DNS: {e:#}");
+        }
+        flush_cache();
     }
 
     /// Forget earlier answers.

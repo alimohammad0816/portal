@@ -121,6 +121,30 @@ pub fn uninstall(purge: bool) -> Result<()> {
 
 // ----------------------------------------------------------------- service --
 
+/// Tell a service that its settings changed.
+pub fn notify_service(name: &str) -> Result<()> {
+    use windows_sys::Win32::System::Services::{
+        ControlService, SERVICE_CONTROL_PARAMCHANGE, SERVICE_STATUS,
+    };
+    let service = manager(ServiceManagerAccess::CONNECT)?
+        .open_service(name, ServiceAccess::PAUSE_CONTINUE)
+        .with_context(|| format!("opening the service {name}"))?;
+    // SAFETY: the handle is open, and the status is a plain out parameter.
+    let ok = unsafe {
+        let mut status: SERVICE_STATUS = std::mem::zeroed();
+        ControlService(
+            service.raw_handle(),
+            SERVICE_CONTROL_PARAMCHANGE,
+            &mut status,
+        )
+    };
+    if ok == 0 {
+        return Err(std::io::Error::last_os_error())
+            .with_context(|| format!("notifying the service {name}"));
+    }
+    Ok(())
+}
+
 fn manager(access: ServiceManagerAccess) -> Result<ServiceManager> {
     ServiceManager::local_computer(None::<&str>, access)
         .context("reaching the service manager (run this as administrator)")
