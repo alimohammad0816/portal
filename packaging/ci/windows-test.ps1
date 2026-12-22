@@ -444,7 +444,7 @@ Check 'uninstalls within a minute' {
     -not (Test-Path $dir)
   }
   $took = ((Get-Date) - $from).TotalSeconds
-  Trace ("{0:n0}s: folder gone: $gone; $((Get-ChildItem $dir -Recurse -ErrorAction SilentlyContinue).FullName -join ' ')" -f $took)
+  Trace ("{0:n0}s: folder gone: $gone; $(if (Test-Path $dir) { (Get-ChildItem $dir -Recurse).FullName -join ' ' })" -f $took)
   Get-Content "$env:TEMP\portal-uninstall.log" -ErrorAction SilentlyContinue | ForEach-Object { Trace $_ }
   $gone -and $took -lt 60
 }
