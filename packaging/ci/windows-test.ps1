@@ -21,7 +21,7 @@ if (-not $Really) {
   $p = Start-Process pwsh "-NoProfile -File `"$PSCommandPath`" `"$Setup`" -Until `"$Until`" -Really" -PassThru -WindowStyle Hidden `
     -RedirectStandardOutput "$work\out.txt" -RedirectStandardError "$work\err.txt"
   $null = $p.Handle
-  $code = if ($p.WaitForExit(($env:LIMIT ?? 9) * 60000)) { $p.ExitCode } else {
+  $code = if ($p.WaitForExit([int]($env:LIMIT ?? 9) * 60000)) { $p.ExitCode } else {
     $state = & {
       '--- stuck; the state at that point'
       Get-Process portal, portald, openvpn, tapctl, pnputil, curl, wsl, portal-desktop, *setup* -ErrorAction SilentlyContinue | ForEach-Object { "$($_.Id) $($_.Name) since $($_.StartTime.ToString('T')) $($_.CommandLine)" }
