@@ -104,17 +104,3 @@ jobs:
         if: cancelled()
         shell: bash
         run: packaging/ci/annotate.sh "Until it was cancelled" sh -c 'cat "$RUNNER_TEMP"/portal-test/*.txt; exit 1'
-
-      - name: Picture of main (temporary)
-        if: always()
-        shell: bash
-        run: |
-          f="$RUNNER_TEMP/portal-test/main.webp"
-          [ -f "$f" ] && base64 -w 3600 "$f" | awk '{print "::notice title=main " NR "::" $0}' || true
-
-      - name: Picture of settings (temporary)
-        if: always()
-        shell: bash
-        run: |
-          f="$RUNNER_TEMP/portal-test/settings.webp"
-          [ -f "$f" ] && base64 -w 3600 "$f" | awk '{print "::notice title=settings " NR "::" $0}' || true

@@ -225,23 +225,6 @@ function FullTunnel {
   Check 'IPv6 too' { Tunneled 'http://[2a01::5]/' }
 }
 Check 'imports a profile' { (Portal import "$work\Test.ovpn") -and (Portal import "$work\Old.ovpn") }
-# OpenVPN's log with the time of each line, to see what takes long.
-function Slowest([scriptblock]$what) {
-  $how = [Diagnostics.ProcessStartInfo]::new($cli)
-  $how.RedirectStandardOutput = $true
-  'log', '--follow' | ForEach-Object { $how.ArgumentList.Add($_) }
-  $p = [Diagnostics.Process]::Start($how)
-  $reader = Start-ThreadJob { param($p) while ($null -ne ($l = $p.StandardOutput.ReadLine())) { [pscustomobject]@{ at = Get-Date; line = $l } } } -ArgumentList $p
-  Start-Sleep 1
-  & $what
-  Start-Sleep 1
-  $p.Kill()
-  $lines = @($reader | Wait-Job -Timeout 5 | Receive-Job)
-  for ($i = 1; $i -lt $lines.Count; $i++) {
-    $gap = ($lines[$i].at - $lines[$i - 1].at).TotalSeconds
-    if ($gap -gt 0.15) { Trace ("{0:n2}s between: {1}  ||  {2}" -f $gap, $lines[$i - 1].line, $lines[$i].line) }
-  }
-}
 Check 'connects at once, every time' {
   $times = foreach ($i in 1..10) {
     $from = Get-Date
@@ -249,13 +232,13 @@ Check 'connects at once, every time' {
     ((Get-Date) - $from).TotalSeconds
     $null = Portal disconnect
   }
-  # The first time may take longer, until a setting of the adapter counts.
-  if ($times[0] -lt 5 -and ($times | Select-Object -Skip 1 | Measure-Object -Maximum).Maximum -lt 2) { return $true }
-  Slowest { $null = Portal connect Test }
-  Trace (Get-NetIPInterface -InterfaceAlias Portal | ForEach-Object { "$($_.AddressFamily) DAD $($_.DadTransmits) $($_.DadRetransmitTimeMs)" })
-  $null = Portal disconnect
   Trace (($times | ForEach-Object { '{0:n1}s' -f $_ }) -join ' ')
-  $false
+  # The first time may take longer, until a setting of the adapter counts.
+  $first, $rest = $times
+  $rest = $rest | Sort-Object
+  # WSL 2's network loses the first packet now and then, also of OpenVPN
+  # alone, and that is sent again after two seconds.
+  $first -lt 5 -and $rest[4] -lt 2 -and $rest[-1] -lt $(if ($wsl -eq 2) { 4 } else { 2 })
 }
 $null = Portal disconnect
 
@@ -429,18 +412,11 @@ Check 'opens' {
 Check 'lists the profiles' { Within 15 { (Shows 'Old') -and (Shows 'Not connected') } }
 Check 'its button connects' { (Press 'Connect') -and (Within 20 { StateIs connected }) }
 Check 'shows it' { Within 5 { (Shows 'Connected') -and (Shows '10.8.0.') } }
-function Picture($name) {
-  $data = try { (Ask 'Page.captureScreenshot' @{ format = 'webp'; quality = 40 }).data } catch { $null }
-  if ($data) { [IO.File]::WriteAllBytes("$work\$name.webp", [Convert]::FromBase64String($data)) }
-}
-Picture main
 Check 'its button disconnects' { (Press 'Disconnect') -and (Within 10 { StateIs disconnected }) }
 Check "offers app rules only where they work ($byApp)" {
   $null = Press 'Settings'
   (Within 5 { Shows 'Sites and IP ranges' }) -and (Shows 'Add app') -eq $byApp
 }
-Start-Sleep 1
-Picture settings
 Check 'finds programs' { (Js "window.__TAURI_INTERNALS__.invoke('list_apps').then(a => a.length)") -gt 0 }
 Check 'knows the network' { [bool](Js "window.__TAURI_INTERNALS__.invoke('current_network').then(n => n?.name)") }
 function StartsAtLogin($on) { Js "window.__TAURI_INTERNALS__.invoke('get_prefs').then(p => window.__TAURI_INTERNALS__.invoke('set_prefs', { prefs: { ...p, launch_at_login: $on } })).then(p => p.launch_at_login)" }
