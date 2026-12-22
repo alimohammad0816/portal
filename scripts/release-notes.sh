@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Release notes from the commit titles since the previous tag, as Markdown.
 # The app shows them in its update dialog, so they say what changed for
-# users: version bumps and commits that only touch CI are left out.
+# users: version bumps and commits that only touch CI are left out. If the
+# release's own commit has a text below its title, that is used instead.
 #
 #   scripts/release-notes.sh v0.2.0 [owner/repo] > notes.md
 set -euo pipefail
@@ -20,14 +21,17 @@ ci_only() {
   [[ -n "$files" ]] && ! grep -qvE '^(\.github/|packaging/ci/)' <<<"$files"
 }
 
+own=$(git log -1 --format=%b "$tag")
 lines=()
-while IFS=' ' read -r sha subject; do
+[[ -z "$own" ]] && while IFS=' ' read -r sha subject; do
   [[ "$subject" =~ ^Release\ v[0-9] ]] && continue
   ci_only "$sha" && continue
   lines+=("- $subject")
 done < <(git log --reverse --no-merges --format='%H %s' "$range")
 
-if ((${#lines[@]} == 0)); then
+if [[ -n "$own" ]]; then
+  printf '%s\n' "$own"
+elif ((${#lines[@]} == 0)); then
   echo "- Maintenance release."
 else
   printf '%s\n' "${lines[@]}"
