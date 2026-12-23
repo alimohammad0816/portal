@@ -2962,7 +2962,7 @@ dependencies = [
 
 [[package]]
 name = "portal-cli"
-version = "0.1.17"
+version = "0.1.18"
 dependencies = [
  "anyhow",
  "clap",
@@ -2976,7 +2976,7 @@ dependencies = [
 
 [[package]]
 name = "portal-core"
-version = "0.1.17"
+version = "0.1.18"
 dependencies = [
  "async-trait",
  "serde",
@@ -2991,7 +2991,7 @@ dependencies = [
 
 [[package]]
 name = "portal-desktop"
-version = "0.1.17"
+version = "0.1.18"
 dependencies = [
  "anyhow",
  "futures-util",
@@ -3017,7 +3017,7 @@ dependencies = [
 
 [[package]]
 name = "portald"
-version = "0.1.17"
+version = "0.1.18"
 dependencies = [
  "anyhow",
  "clap",
