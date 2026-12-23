@@ -179,6 +179,9 @@ refuses to open one downloaded with a browser. If you did that, open it
 once, then allow it under System Settings › Privacy & Security › **Open
 Anyway**. The two ways above don't need this.
 
+A new release gets its macOS package a little after the others. If the
+download isn't found (404), try again later.
+
 It contains the app, the `portal` command, the `portald` service and an
 OpenVPN of its own; nothing else is needed. Updates install from the app,
 as on Linux. After one, macOS may ask whether Portal may use the passwords
@@ -264,14 +267,17 @@ Silicon runner, with OpenVPN and its libraries built from their pinned
 sources. `packaging/ci/macos-test.sh` then installs it on macOS 26,
 connects to an OpenVPN server on the same machine, and checks DNS, the kill
 switch, split tunneling, recovery after a crash, and that disconnecting and
-uninstalling leave nothing behind. CI does this for every push to `main`, and
-a release waits for the run of its commit and publishes that package.
+uninstalling leave nothing behind. CI does this for every push to `main`.
 
-If GitHub has no Mac free, CI fails with "not acquired by Runner".
-`.github/workflows/retry.yml` then asks again by itself for up to five hours,
-and a release waits for it. To publish an existing tag with the
-current workflow, choose **Run workflow** on the Release workflow and enter
-the tag.
+GitHub can take long to find a free Mac, so a release doesn't wait for one:
+it goes out with the other packages, and the macOS package of its commit's CI
+run is added once that run's test passes. Until then, Macs that have Portal
+aren't offered the update. If no Mac is free, CI fails with "not acquired by
+Runner", and `.github/workflows/retry.yml` asks again by itself for up to five
+hours. If the test itself fails, the release stays without a macOS package.
+
+To publish an existing tag with the current workflow, choose **Run workflow**
+on the Release workflow and enter the tag.
 
 The Windows installer is built by `.github/workflows/windows.yml`, around
 the OpenVPN project's own pinned builds. `packaging/ci/windows-test.ps1`

@@ -105,3 +105,11 @@ jobs:
         if: cancelled()
         shell: bash
         run: packaging/ci/annotate.sh "Until it was cancelled" sh -c 'cat "$RUNNER_TEMP"/portal-test/*.txt; exit 1'
+
+  # Tells releases that every test above passed.
+  passed:
+    name: Passed
+    needs: use
+    runs-on: ubuntu-24.04
+    steps:
+      - run: "true"

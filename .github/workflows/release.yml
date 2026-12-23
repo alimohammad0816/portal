@@ -11,9 +11,10 @@ name: Release
 #   .exe  x64  Windows 10 22H2+ (see windows.yml)
 #
 # Every package is installed in a fresh container of each distro (or on a
-# Mac or a Windows PC) first; nothing is published unless all of them pass.
-# Only Windows can't hold back the others: if its test fails, the release
-# goes out without its installer. Pushes to main that touch
+# Mac or a Windows PC) first, and only published if that passes. All Linux
+# packages have to. If Windows' test fails, the release goes out without its
+# installer. The macOS package is added to the release once its test passes,
+# because GitHub can take hours to find a free Mac. Pushes to main that touch
 # packaging run the same build and tests without publishing.
 #
 # If a release got stuck on something that isn't its own fault, "Run
@@ -206,74 +207,38 @@ jobs:
           cat log.txt
 
   ci:
-    name: macOS and Windows packages from CI
-    # Free Macs are scarce, and CI builds and tests these packages of every
-    # commit on main anyway. So wait for that run instead of asking for
-    # another Mac.
+    name: Checks and Windows package from CI
+    # CI checks every commit on main and builds and tests its Windows and
+    # macOS packages anyway, so take them from there.
     if: inputs.tag || github.ref_type == 'tag'
     runs-on: ubuntu-24.04
     timeout-minutes: 330
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
     steps:
-      - name: Wait for CI
-        id: ci
-        env:
-          GH_TOKEN: ${{ github.token }}
-          REPO: ${{ github.repository }}
+      # The workflow's own version, not the tag's, for the script.
+      - uses: actions/checkout@v5
+
+      - name: Wait for the checks
+        run: packaging/ci/wait-for-ci.sh "$TAG" check
+
+      - name: Wait for Windows
+        id: windows
         run: |
-          sha=$(gh api "repos/$REPO/commits/$TAG" --jq .sha)
-          echo "$TAG is $sha"
-          while true; do
-            read -r id status result < <(gh api \
-              "repos/$REPO/actions/workflows/ci.yml/runs?head_sha=$sha&event=push&branch=main" \
-              --jq '.workflow_runs[0] // {} | "\(.id) \(.status) \(.conclusion)"') || true
-            echo "CI run $id: $status $result"
-            if [ "$status" = completed ]; then
-              # No Mac was free: retry.yml asks again.
-              waiting=$(gh api "repos/$REPO/actions/runs/$id/jobs?per_page=100" \
-                --jq '[.jobs[] | select(.conclusion == "cancelled" and .steps == [])] | length') || waiting=1
-              if [ "$result" != failure ] || [ "$waiting" = 0 ]; then break; fi
-              echo "$waiting job(s) never started; waiting for the retry"
-            fi
-            sleep 60
-          done
-          # What didn't pass; Windows' jobs only decide about its installer.
-          gh api --paginate "repos/$REPO/actions/runs/$id/jobs?per_page=100" \
-            --jq '.jobs[] | "\(.conclusion) \(.name)"' > jobs.txt
-          cat jobs.txt
-          if grep -v ' Windows' jobs.txt | grep -qv '^success '; then
-            echo "::error::CI ended with '$result' for this commit. Re-run its failed jobs (https://github.com/$REPO/actions/runs/$id), then this one."
-            exit 1
-          fi
-          echo "run=$id" >> "$GITHUB_OUTPUT"
-          if grep -q ' Windows' jobs.txt && ! grep ' Windows' jobs.txt | grep -qv '^success '; then
-            echo "windows=true" >> "$GITHUB_OUTPUT"
-          else
+          packaging/ci/wait-for-ci.sh "$TAG" Windows "Windows / Passed" ||
             echo "::warning::CI's Windows jobs didn't pass: publishing without the Windows installer."
-          fi
 
       - uses: actions/download-artifact@v4
-        with:
-          name: packages-macos
-          path: out
-          run-id: ${{ steps.ci.outputs.run }}
-          github-token: ${{ github.token }}
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: packages-macos
-          path: out/*
-          if-no-files-found: error
-
-      - uses: actions/download-artifact@v4
-        if: steps.ci.outputs.windows
+        if: steps.windows.outputs.run
         with:
           name: packages-windows
           path: windows
-          run-id: ${{ steps.ci.outputs.run }}
+          run-id: ${{ steps.windows.outputs.run }}
           github-token: ${{ github.token }}
 
       - uses: actions/upload-artifact@v4
-        if: steps.ci.outputs.windows
+        if: steps.windows.outputs.run
         with:
           name: packages-windows
           path: windows/*
@@ -297,7 +262,8 @@ jobs:
           path: out
           merge-multiple: true
 
-      - name: Sign
+      - &sign
+        name: Sign
         env:
           MINISIGN_SECRET_KEY: ${{ secrets.MINISIGN_SECRET_KEY }}
           VERSION: ${{ needs.build.outputs.version }}
@@ -340,3 +306,39 @@ jobs:
           name: Portal ${{ needs.build.outputs.version }}
           body_path: ${{ runner.temp }}/notes.md
           files: out/*
+
+  macos:
+    name: Add the macOS package
+    needs: [build, publish]
+    runs-on: ubuntu-22.04
+    timeout-minutes: 330
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+    steps:
+      # The workflow's own version, not the tag's, for the script.
+      - uses: actions/checkout@v5
+
+      - name: Wait for macOS
+        id: macos
+        run: packaging/ci/wait-for-ci.sh "$TAG" macOS
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: packages-macos
+          path: out
+          run-id: ${{ steps.macos.outputs.run }}
+          github-token: ${{ github.token }}
+
+      - *sign
+
+      - name: Add to the release
+        run: |
+          gh release download "$TAG" -R "$REPO" -p SHA256SUMS -D published
+          # The published sums, with this package's in place of older ones.
+          awk 'NR == FNR { new[$2]; print; next } !($2 in new)' \
+            out/SHA256SUMS published/SHA256SUMS | sort -k2 > SHA256SUMS
+          rm out/SHA256SUMS
+          cat SHA256SUMS
+          gh release upload "$TAG" -R "$REPO" --clobber out/*
+          gh release upload "$TAG" -R "$REPO" --clobber SHA256SUMS
